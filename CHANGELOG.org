@@ -1,0 +1,43 @@
+#+title: Changelog
+
+All notable changes. The format follows [[https://keepachangelog.com/en/1.1.0/][Keep a Changelog]], and versions follow [[https://semver.org/][Semantic Versioning]].
+
+* 0.1.1-rc1 (unreleased)
+- ~preview~ shows a message or reason filled in with sample values.
+- ~pass_template~ (~passmsg~) posts a message after someone answers. Raids are batched, up to 25 users per message.
+- ~[bot] daily_summary~ posts the last 24 hours of ~stats~ per room to the log room at a set UTC time.
+- ~watch~ and ~unwatch~ add and remove watched rooms from Matrix. The rooms are stored in ~state.db~, which moves to schema version 4. ~rooms~ shows where each room comes from.
+- The setup wizard asks for room names and puts ~dry_run~ in each room, then prints starter commands.
+- ~summary~, ~maxpending~ and ~dryrun all~ change ~daily_summary~, ~max_pending_per_room~ and ~dry_run~ of ~[bot]~ from Matrix. The values are stored in ~state.db~ and win over the config file until ~default~; ~config bot~ marks them ~*~. ~summary now~ posts the summary at once.
+- ~rename~ sets or clears the command name of any watched room. Names of config-file rooms are stored in a new table, and ~state.db~ moves to schema version 5.
+- The default ~command_prefix~ is now ~.hallpass~ (was ~!hallpass~). Set ~command_prefix = "!hallpass"~ to keep the old one.
+- The README is now a short overview. User docs moved to ~docs/~ (how it works, install, commands, configuration) and ship in the release archive. A one-page website is in ~site/~, published by ~pages.yml~.
+- ~version~ replies with the version, git revision, target and compiler. Builds without ~.git~ take the revision from ~HALLPASS_REVISION~; the container and release builds set it. ~help~ shows the revision too.
+
+* 0.1.0 (unreleased)
+- Per-room checks in four modes (~any~, ~count~, ~phrase~, ~code~) with a timeout and ~max_attempts~. Ban escalation uses ~ban_after~ and ~ban_window~. Exemptions cover power level, allow lists, manual exemptions, earlier passes and invites from a moderator.
+- Encrypted rooms: cross-signing setup, a recovery key, and a re-fetch of answers it could not decrypt before it removes anyone. The setup wizard (~matrix-hallpass setup~) logs in, prints the recovery key once, generates the store passphrase and writes the config.
+- Commands for operators and room moderators. Per-room settings from ~set~ are stored in SQLite. Global settings come from the config file and reload on ~SIGHUP~. ~dry_run~ logs kicks and bans without sending them.
+- Raid handling: a pending cap per room, kick-only overflow, batched and capped notices, one log-room alert per raid, and retries of rate-limited removals after the server's ~retry_after~.
+- Crash safety: each sync batch is one SQLite transaction. A failed write or commit exits with code 1, and systemd restarts the bot from the last saved sync position. ~state.db~ has schema version 3, and another version exits with code 2.
+- Deployment: a sandboxed systemd unit, a Podman Quadlet unit, a distroless container image and an x86_64 Linux binary, each with third-party licence notices. The release workflow pushes ~:<version>~ after the binary smoke tests pass, and ~latest.yml~ moves ~:latest~ for final releases.
+- Login: a failed token refresh no longer stops the bot. Only a refresh token that the server rejects exits with code 3.
+- Encryption setup: a permanent error (a rejected password, a wrong or unreadable recovery key) exits with code 2. A network or 5xx failure exits with code 1 and systemd restarts the bot.
+- Recovery key: when a new key cannot be written to disk, recovery stays on and the key is printed once to the service log, and the bot exits with code 2. A start that fails before recovery is turned on leaves no false "recovery key lost" alert.
+- Restart grace: a deadline that passed while the bot was down gets the 2 minutes once per entry, so a restart loop does not extend it.
+- Restart limits: both units back off from 10 s to 5 minutes between restarts (systemd 254) and stop after 15 starts in 2 hours.
+- Sync health: the watchdog stops pinging systemd after 10 minutes without a sync batch, unless sync is failing and its current request is younger than 10 minutes, so a hung request gets a restart. Sync that fails for 15 minutes is logged, and the log room hears when it recovers.
+- Clock jumps: a wall clock that jumps no longer prunes history early or strands deadlines.
+- Unwatched rooms: pending rows of a room that is not watched stay on disk for up to 30 days, in case the room is watched again.
+- Startup loads the stored state in one transaction.
+- Log-room lines wait for the batch's commit, so the log room never reports an action that was rolled back.
+- Schema migrations: ~state.db~ is upgraded in place by numbered steps, each in its own transaction with its version bump. Version 3 is the baseline and has no steps yet. A version outside the supported range still exits with code 2.
+- History scans no longer count a message twice.
+- Dry run: when it ends for a room (a reload or ~set dry_run off~), joiners who never saw a notice get a new full timeout and a notice, so none is kicked unwarned.
+- Challenge notices: a joiner whose notice failed to post 3 times is dropped with a warning at the deadline, not kicked.
+- History check: a joiner whose history stays unreadable after 3 retries is dropped with a warning at the deadline, not kicked.
+- Encryption setup: a token revoked while setup runs exits with code 3, like a revoked token on sync. It exited with code 1 or 2 before.
+- Encrypted answers: a timed-out joiner whose messages stay undecryptable after 3 retries is dropped with a warning, not kicked.
+- Commands: each setting is a command (~dryrun off~, ~mode code~, ~mode count 3~, ~timeout 15m~, ~welcome on~, ~message "..."~, ~kickmsg "..."~); without a value it shows the setting. Rooms may have a ~name~ for commands. With one watched room, control-room commands need no room. ~help~ shows the configured prefix and examples. ~config bot~ replaces ~config~ without a room.
+- Messages: ~group_notice_template~ sets the raid notice and ~overflow_reason~ the kick reason while a room is full. Templates accept ~{time}~ for ~{timeout}~.
+- Room upgrades: a tombstone in a watched room drops its pending joiners, stops challenges there and reports the new room to the log room. The check also runs at start, since a restart does not replay the event.

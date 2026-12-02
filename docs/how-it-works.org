@@ -1,0 +1,90 @@
+#+title: How matrix-hallpass works
+#+options: toc:2
+
+* Overview
+hallpass kicks new members of a watched room who don't answer a challenge before the timeout. With ~ban_after~ set, an account kicked that many times within ~ban_window~ is banned on the last one.
+
+The challenge is plain text. It does nothing against a person, or a bot that can read.
+
+* Join process
+1. Someone joins a watched room.
+2. The bot posts a notice that says what to do and how long they have. Joins within 2 seconds share one notice.
+3. The person answers before the time limit (~timeout~, 10 minutes by default).
+4. If they pass, they stay. They are not checked again (~remember_passed~).
+5. If they do not pass, the bot kicks them. With ~ban_after~ set, the Nth kick within ~ban_window~ is a ban.
+
+** Check modes
+Each room picks one mode.
+
+| mode     | passes when the person sends ...                                                      |
+|----------+---------------------------------------------------------------------------------------|
+| ~any~    | one ~m.room.message~ or ~m.sticker~ event                                             |
+| ~count~  | ~count~ such events                                                                   |
+| ~phrase~ | a text message equal to ~phrase~; case, spacing, quotes and end punctuation are ignored |
+| ~code~   | the random 6-character code in their notice                                           |
+
+Details:
+- A reply to the notice does not pass on its own. The bot removes the quoted part of the reply, which holds the code.
+- Edits never count.
+- ~max_attempts~ removes someone early after that many wrong phrase or code answers.
+- In encrypted rooms, an event the bot cannot decrypt counts as activity. Before it removes someone, the bot asks for those events again, up to 3 times with a growing wait, in case the room key arrives late.
+
+** Leaving and rejoining
+Leaving and joining again does not reset the clock. Someone who rejoins after their deadline gets 2 more minutes.
+
+* Exemptions
+- anyone in ~admins~
+- anyone with a power level above ~exempt_power_above~ (in v12 rooms the room creators have unlimited power)
+- users and servers in ~allow_users~ and ~allow_servers~
+- users exempted with the ~exempt~ command
+- people who passed before (turn this off with ~remember_passed = false~)
+- people invited by someone with a power level above ~exempt_power_above~. An invite from an ordinary member does not count. ~exempt_invited = false~ turns this off.
+
+In an invite-only room (~join_rule~ is ~invite~ or ~knock~), set ~exempt_invited = false~. Otherwise everyone a moderator invites skips the check. If the bot joins an invite-only room with ~exempt_invited~ on, it posts a warning in the log room.
+
+* Raids
+~max_pending_per_room~ (5000 by default) caps how many people can wait on a check in one room. Once a room hits the cap, the bot kicks new joiners at once, with no notice, until the number waiting goes down.
+- These kicks never count toward a ban.
+- The log room gets one alert per raid.
+- Notices are grouped and limited, so the bot does not flood the room.
+- The same number caps the records the bot keeps of people who left before passing.
+
+* Restarts and missed events
+hallpass runs a deadline only after it has handled a sync that started after that deadline. After a crash it re-reads events from its last saved sync position before it runs any deadline.
+
+It ignores ~origin_server_ts~ on live events. A remote server can set that to any value.
+
+hallpass lets a user in when it can't check them: after a database read error at join time, or for a join it first sees more than 1 hour late.
+
+It keeps a user in the room and warns in the log room after 3 failed tries at any of these:
+- posting their notice
+- reading the room history at their deadline
+- decrypting their messages
+
+When a watched room is upgraded, hallpass lets in everyone pending in the old room and stops checking it. The log room gets an error with the new room's ID. Add that room to the config by hand.
+
+* Data storage
+Everything is in ~state.db~, a SQLite file in the state directory:
+- deadline and message count for each pending user
+- users who passed
+- kick history, for ~ban_after~
+- exemptions added with ~exempt~
+- settings changed with ~set~
+- rooms added with ~watch~
+- 30 days of ~stats~
+
+hallpass writes each sync batch and the new sync position in one transaction. On replay it matches joins and messages by event ID and counts nothing twice.
+
+* Limitations
+- The check is text. It only stops bots that cannot read.
+- Login is by password through ~/login~, and password UIA for cross-signing setup. The bot account must allow password login. OIDC/MAS-only login and OAuth UIA are not supported.
+- Refresh-token rotation is not crash-safe. If the process dies between a token refresh and saving ~session.json~, the next start exits with code 3 and needs a new login (a new device).
+- A fresh start with an empty SDK store does not check joins that happened while the bot was down. Joins first seen more than 1 hour after they happened are let in. Both cases let people in.
+- A member event without ~prev_content~ counts as a join. A profile change from a server that leaves it out would check a member again. This has not been seen on Synapse.
+- ~exempt_invited~ needs Synapse's non-standard ~unsigned.prev_sender~. On other homeservers it does nothing, with no warning.
+- During catch-up, commands with a server timestamp more than 5 minutes old are dropped. This is the one place the bot trusts a server timestamp, and it only affects allowed senders.
+- In ~code~ mode, a raid of more than about 50 joiners within 2 seconds means later joiners see their notice late. Code notices are capped at 2 per room every 2 seconds.
+- Only tested on Synapse. Load tests: 4000 joiners on a local Synapse with rate limits off, and 60-joiner raids (40 silent) with Synapse's default limits. In those raids, kicks landed 39 to 41 seconds after the deadline at the median, and up to about 3 minutes at most. With the rate-limit override, they landed within 0.2 seconds. Not tested with rooms of 100,000 members or over long runs.
+- On a homeserver you do not run, such as matrix.org, you cannot turn off rate limits for the bot. Kicks in a raid go at the server's rate: with Synapse defaults, about one every 5 seconds after the first 10. A lower ~max_pending_per_room~ and ~ban_after = 1~ cut the number of requests.
+- Pass messages (~pass_template~) wait in memory. A restart drops those not yet posted.
+- ~cargo deny~ ignores three advisories that matrix-sdk 0.19.1 pins (see [[file:../deny.toml][deny.toml]]): the bundled SQLite before 3.54 (only exploitable with write access to the 0700 state directory), ~anymap2~ being unmaintained, and ~chrono~ being unmaintained.

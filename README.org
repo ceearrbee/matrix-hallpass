@@ -1,0 +1,65 @@
+#+title: matrix-hallpass
+
+A Matrix bot that kicks new room members who don't answer a challenge in time.
+
+When someone joins a watched room, hallpass posts a notice asking for a message, a phrase or a code. If nothing arrives before the timeout, it kicks them. With ~ban_after~ set, an account kicked that many times within ~ban_window~ is banned on the last one.
+
+Written in Rust on [[https://github.com/matrix-org/matrix-rust-sdk][matrix-rust-sdk]] 0.19.1. Website: [[https://ceearrbee.github.io/matrix-hallpass/][ceearrbee.github.io/matrix-hallpass]].
+
+* Limits
+The challenge is plain text. It does nothing against a person, or a bot that can read. hallpass has only been tested on Synapse, and the bot account needs password login; OIDC or MAS-only accounts don't work.
+
+* Check modes
+Each room picks one mode:
+
+| mode     | passes when the person sends ...                       |
+|----------+--------------------------------------------------------|
+| ~any~    | any message or sticker                                 |
+| ~count~  | a set number of messages (3 by default)                |
+| ~phrase~ | a phrase you choose, such as "I have read the rules"   |
+| ~code~   | the random 6-character code in their notice            |
+
+The default time limit is 10 minutes. Admins, moderators, allow-listed users and servers, and people who passed before are not checked. See [[file:docs/how-it-works.org][how it works]] for the details.
+
+* Quick start
+With Podman:
+#+begin_src sh
+podman run -it --rm -v matrix-hallpass-data:/data:Z \
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.0 setup
+# then install deploy/matrix-hallpass.container as a Quadlet unit
+#+end_src
+
+With systemd and the release binary:
+#+begin_src sh
+install -m 0755 matrix-hallpass /usr/local/bin/
+install -d -m 0700 /etc/matrix-hallpass/credentials   # put the password file here
+install -m 0644 config.example.toml /etc/matrix-hallpass/config.toml   # edit it
+install -m 0644 deploy/matrix-hallpass.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now matrix-hallpass
+#+end_src
+
+Before you start, create the bot account, turn off its rate limits, and give it power to kick in each room. [[file:docs/install.org][docs/install.org]] walks through every step.
+
+Then, in Matrix:
+#+begin_src text
+.hallpass status
+.hallpass timeout 15m
+.hallpass dryrun off
+#+end_src
+
+* Documentation
+- [[file:docs/how-it-works.org][How it works]]: the check, who is skipped, raids, known limits.
+- [[file:docs/install.org][Install and run]]: account, secrets, setup wizard, systemd, Podman, exit codes.
+- [[file:docs/commands.org][Commands]]: what to type in Matrix, and who may type it.
+- [[file:docs/configuration.org][Configuration]]: every config key, with its default and limits.
+- [[file:CHANGELOG.org][CHANGELOG.org]]: what changed in each version.
+
+* Development
+See [[file:CONTRIBUTING.org][CONTRIBUTING.org]]. In short: ~just check~ runs fmt, clippy, the tests and ~cargo deny~. ~just e2e~ runs the bot against a throwaway Synapse in podman, with real encryption. ~just faults~ and ~just load~ test crashes, outages and raids.
+
+Security problems: see [[file:SECURITY.org][SECURITY.org]].
+
+* Licence
+Copyright the matrix-hallpass contributors. matrix-hallpass is free software under the GNU Affero General Public License, version 3 or (at your option) any later version. See [[file:LICENSE][LICENSE]].
+
+The AGPL says that people who use a /modified/ version over a network must be able to get its source. The bot's ~help~ reply ends with a source link, taken from ~repository~ in ~Cargo.toml~. If you run a modified version, point that field at your source.

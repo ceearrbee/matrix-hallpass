@@ -1,0 +1,23 @@
+#+title: Security policy
+
+* Supported versions
+Only the latest release gets security fixes. Before 1.0, a fix ships as a new minor or patch release; there are no backports.
+
+* Reporting a vulnerability
+Please report privately through GitHub's [[https://github.com/ceearrbee/matrix-hallpass/security/advisories/new][private vulnerability reporting]] (the repository's Security tab, "Report a vulnerability"). Don't open a public issue for a security problem.
+
+Include the version (~matrix-hallpass --version~ or the image tag), the homeserver and its version, and the steps or events that trigger the problem. Leave out tokens, recovery keys and message contents.
+
+You should get a reply within 14 days. A fix and an advisory are published together, and reporters are credited unless they ask not to be.
+
+* In scope
+- Anything that lets an unauthorised user run commands or change settings.
+- Bypassing the check without answering it (other than by reading the notice, which is the known limit of a text captcha).
+- Getting real members kicked or banned wrongly.
+- Leaking secrets, the session, the recovery key or message bodies.
+- Making the bot use unbounded memory, CPU or requests.
+
+Known limits listed in the README are not vulnerabilities, but a way to exploit one in a way the README doesn't describe is.
+
+* Dependencies
+~cargo deny check~ runs in CI. Ignored advisories, and why, are listed in ~deny.toml~.

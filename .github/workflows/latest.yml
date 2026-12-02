@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Publishing a draft release moves the image's :latest tag to that release's version.
+# release.yml pushes only :<version>, so :latest never points at an unreviewed build.
+# A prerelease, or a tag with `-` (an rc published without the prerelease flag), does not move it.
+name: latest
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  latest:
+    if: ${{ !github.event.release.prerelease && !contains(github.event.release.tag_name, '-') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Tag the image
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # Copies the manifest on the registry, so :latest has the same digest.
+          docker buildx imagetools create -t "$repo:latest" "$repo:${TAG#v}"

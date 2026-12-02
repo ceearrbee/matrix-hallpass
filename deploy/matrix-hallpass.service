@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Sandboxed systemd unit. Install the binary to /usr/local/bin and the config to
+# /etc/matrix-hallpass/config.toml. `systemd-analyze security matrix-hallpass` should
+# rate it "OK" or better.
+
+[Unit]
+Description=Matrix bot that removes joiners who do not pass the room check
+Documentation=https://github.com/ceearrbee/matrix-hallpass#readme
+Wants=network-online.target
+After=network-online.target
+# Give up after 15 starts in 2 h, about 55 min of failure at the restart delays below (a
+# crash loop such as a full disk); `systemctl reset-failed` clears it. Before systemd 254
+# the delay stays 10 s and the limit trips after 2.5 min: raise StartLimitBurst there.
+StartLimitIntervalSec=2h
+StartLimitBurst=15
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/matrix-hallpass --config /etc/matrix-hallpass/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=10s
+# Needs systemd 254: the delay grows from 10 s to 5 min in 5 steps.
+RestartSteps=5
+RestartMaxDelaySec=5min
+# 2 = bad config, 3 = access token revoked or account locked/deactivated: restarting
+# will not help. The main process validates the config itself and exits 2.
+RestartPreventExitStatus=2 3
+WatchdogSec=120s
+# READY is sent after the first sync, which for large rooms (full member state, no
+# lazy loading) can take minutes.
+TimeoutStartSec=15min
+TimeoutStopSec=30s
+
+DynamicUser=yes
+StateDirectory=matrix-hallpass
+StateDirectoryMode=0700
+UMask=0077
+# Optional credentials in /etc/matrix-hallpass/credentials/ (root-owned, mode 0600):
+# password (first login only), store_passphrase (>= 16 chars), recovery_key (only if the
+# account already had cross-signing). Without them the bot uses files in the state directory.
+#LoadCredential=password:/etc/matrix-hallpass/credentials/password
+#LoadCredential=store_passphrase:/etc/matrix-hallpass/credentials/store_passphrase
+#LoadCredential=recovery_key:/etc/matrix-hallpass/credentials/recovery_key
+
+# Sandbox.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+DevicePolicy=closed
+IPAddressDeny=link-local multicast
+
+[Install]
+WantedBy=multi-user.target

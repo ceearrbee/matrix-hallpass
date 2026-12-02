@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Build: podman build -f deploy/Containerfile -t matrix-hallpass .
+# The final image has only the binary, CA certificates and libc (distroless, nonroot),
+# plus LICENSE and the third-party notices under /usr/share/doc/matrix-hallpass.
+# Base images are pinned by digest; update tag and digest together.
+
+FROM docker.io/library/rust:1.98.1-slim-trixie@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake clang && rm -rf /var/lib/apt/lists/*
+# Licence notices for everything linked into the binary.
+RUN cargo install --locked --features cli cargo-about@0.9.3
+WORKDIR /src
+# rust-toolchain.toml is not copied: the image already is that toolchain, and the file
+# would make rustup download clippy and rustfmt.
+COPY Cargo.toml Cargo.lock LICENSE build.rs ./
+COPY deploy/about.toml deploy/about.hbs ./deploy/
+COPY src ./src
+# .git is not copied, so build.rs takes the revision for `version` from here (12 chars).
+ARG REVISION=unknown
+# Strip the build path from panic messages, as release.yml does.
+RUN HALLPASS_REVISION="$(printf %.12s "$REVISION")" RUSTFLAGS="--remap-path-prefix=/src=." \
+    cargo build --release --locked \
+    && cargo about generate --locked -c deploy/about.toml deploy/about.hbs -o THIRD-PARTY-LICENSES.txt \
+    && mkdir -p /data-skel
+
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cc66d222f0a7ec996b78a99fe76a969bc80b539a5016ad866c14d1949bc6d0ab
+ARG VERSION=0.1.0
+ARG REVISION=unknown
+ARG SOURCE=https://github.com/ceearrbee/matrix-hallpass
+LABEL org.opencontainers.image.title="matrix-hallpass" \
+      org.opencontainers.image.description="Matrix bot that removes joiners who do not pass a per-room challenge in time" \
+      org.opencontainers.image.source="${SOURCE}" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+COPY --from=build /src/target/release/matrix-hallpass /usr/local/bin/matrix-hallpass
+COPY --from=build /src/LICENSE /src/THIRD-PARTY-LICENSES.txt /usr/share/doc/matrix-hallpass/
+# The state directory must belong to the nonroot user (65532) before VOLUME.
+COPY --from=build --chown=65532:65532 --chmod=0700 /data-skel /data
+# State (session, encrypted SDK store, state.db). Mount a volume here.
+ENV STATE_DIRECTORY=/data
+VOLUME ["/data"]
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/matrix-hallpass"]
+CMD []

@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Podman Quadlet unit: copy to ~/.config/containers/systemd/, then `systemctl --user daemon-reload`.
+# Setup, secrets and the config path: docs/install.org, section "Run in a container".
+
+[Unit]
+Description=matrix-hallpass
+Wants=network-online.target
+After=network-online.target
+# Give up after 15 starts in 2 h, about 55 min of failure at the restart delays below (a
+# crash loop such as a full disk); `systemctl reset-failed` clears it. Before systemd 254
+# the delay stays 10 s and the limit trips after 2.5 min: raise StartLimitBurst there.
+StartLimitIntervalSec=2h
+StartLimitBurst=15
+
+[Container]
+Image=ghcr.io/ceearrbee/matrix-hallpass:0.1.0
+Exec=--config /etc/matrix-hallpass/config.toml
+Volume=matrix-hallpass-data:/data:Z
+Volume=%h/.config/matrix-hallpass/config.toml:/etc/matrix-hallpass/config.toml:ro,Z
+#Secret=hallpass_store_passphrase,type=mount,target=/run/secrets/store_passphrase,mode=0400,uid=65532
+Secret=hallpass_password,type=mount,target=/run/secrets/password,mode=0400,uid=65532
+#Secret=hallpass_recovery_key,type=mount,target=/run/secrets/recovery_key,mode=0400,uid=65532
+Environment=CREDENTIALS_DIRECTORY=/run/secrets
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+Notify=true
+StopTimeout=30
+# `systemctl --user reload` sends SIGHUP to the bot (config reload).
+ReloadSignal=SIGHUP
+
+[Service]
+Restart=on-failure
+RestartSec=10s
+# Needs systemd 254: the delay grows from 10 s to 5 min in 5 steps.
+RestartSteps=5
+RestartMaxDelaySec=5min
+RestartPreventExitStatus=2 3
+# READY comes after the first sync, which can take minutes for large rooms.
+TimeoutStartSec=15min
+# The bot pings every 10s; Notify=true makes podman forward the pings (checked on
+# podman 5.8, rootless).
+WatchdogSec=120s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,154 @@
+#+title: Installing and running matrix-hallpass
+#+options: toc:2
+
+* First run, step by step
+1. Create a Matrix account for the bot on your homeserver.
+2. Turn off rate limits for that account (see [[*The bot account][The bot account]]).
+3. Get the bot: a container image, a release binary, or build it yourself.
+4. Run ~matrix-hallpass setup~. It logs in, sets up encryption and writes the config file.
+5. Start the bot with systemd or Podman.
+6. In each room, give the bot power to kick, redact and ban, then invite it from an account in ~admins~.
+
+Start with ~dry_run~ on; the wizard turns it on in each room. The bot logs what it would do, but kicks nobody. Turn it off with ~.hallpass dryrun off~ in each room.
+
+* Get the bot
+** Release binary or container image
+Each [[https://github.com/ceearrbee/matrix-hallpass/releases][release]] has a binary for x86_64 Linux (glibc 2.36 or newer) and a container image, ~ghcr.io/ceearrbee/matrix-hallpass~. On hosts with an older glibc, such as RHEL or AlmaLinux 9 (glibc 2.34), use the image or build from source. Each release ships ~THIRD-PARTY-LICENSES.txt~ (in the image: ~/usr/share/doc/matrix-hallpass/~).
+
+** Build from source
+You need Rust 1.96 or newer, a C compiler, ~cmake~ and ~clang~. The last two build the bundled SQLite and aws-lc.
+#+begin_src sh
+cargo build --release --locked      # or: just build
+# the binary is target/release/matrix-hallpass
+#+end_src
+
+* The bot account
+1. Create a normal user account for the bot on your homeserver.
+2. Turn off its rate limits. On Synapse:
+   #+begin_src sh
+   curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+     -d '{"messages_per_second": 0, "burst_count": 0}' \
+     "https://matrix.example.org/_synapse/admin/v1/users/@hallpass:example.org/override_ratelimit"
+   #+end_src
+   Without this, kicks slow down in a raid. Synapse's default limit is 0.2 events per second after the first 10. Every kick, notice and redaction the bot sends shares it. The bot retries a rate-limited kick after the server's ~retry_after~. It gives up after an hour and reports that in the log room. Timings are in [[file:how-it-works.org::*Limitations][Limitations]].
+3. In every watched room, give the bot a power level that can kick, redact (for ~redact_challenge~ and ~redact_replies~) and ban (if ~ban_after~ is above 0). The log room reports any missing power.
+4. Invite the bot to each room *from an account listed in ~bot.admins~*. It refuses invites from anyone else, and invites to rooms that are not in its config.
+
+* Secrets
+Secrets are files. They are never values in the config. The bot refuses a secret file that another user owns, or that has any group or other permission. Use mode 0600 or 0400. systemd credentials owned by root may be group-readable (0440).
+
+| credential name    | when it is needed                                          |
+|--------------------+------------------------------------------------------------|
+| ~password~         | first login only; after that the bot uses ~session.json~   |
+| ~store_passphrase~ | optional; 16 characters or more; made for you if left out |
+| ~recovery_key~     | only if the account already had cross-signing set up       |
+
+The bot reads them from ~$CREDENTIALS_DIRECTORY/<name>~ (systemd ~LoadCredential=~ or a podman secret), or from the ~*_file~ paths in ~[matrix]~.
+
+Without ~store_passphrase~, the bot makes a random 64-character hex passphrase on first start, while the SDK store is empty. It saves it to ~<state>/store-passphrase~ (mode 0600) and reuses it on later starts. If an SDK store already exists with no passphrase, the bot will not overwrite it and exits with code 2.
+
+* Setup wizard
+~matrix-hallpass setup~ asks for:
+- the homeserver URL and the bot's user ID
+- the password (hidden, checked against the server)
+- the admin user IDs
+- the rooms to watch (by ID or alias) and a short name for each
+- an optional log room
+- the check mode
+
+#+begin_src sh
+matrix-hallpass setup
+# in a container (docker works the same way):
+podman run -it --rm -v matrix-hallpass-data:/data:Z \
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.0 setup
+#+end_src
+
+What it does:
+- Logs in, sets up cross-signing, and makes the store passphrase if none is set.
+- Prints the recovery key once to the terminal. The key is never saved to disk or to the config. Keep it somewhere safe.
+- Writes the config (mode 0600) to the ~--config~ path. The default is ~/etc/matrix-hallpass/config.toml~ if that file exists, else ~config.toml~ in the state directory.
+- Puts ~dry_run~ on in each room, then prints some commands to start with.
+- Run it again to log in as a new device after a revoked token (exit code 3).
+
+** Without the wizard
+On first start the bot logs in with the ~password~ credential and saves ~session.json~ (mode 0600) in its state directory. It makes the store passphrase if none is set, and sets up cross-signing. For a new account it writes a new recovery key to ~<state>/recovery-key~. Move that file somewhere offline and delete it. If the bot cannot write the file, it prints the key once to the service log and exits with code 2. Copy the key from the log, then remove it from the log. You need the key if the encrypted store is ever lost.
+
+* Run with systemd
+[[file:../deploy/matrix-hallpass.service][deploy/matrix-hallpass.service]] is a locked-down unit (~systemd-analyze security~ rates it 1.1 "OK"). It uses ~DynamicUser~, ~StateDirectory=matrix-hallpass~ and ~LoadCredential=~.
+#+begin_src sh
+install -m 0755 target/release/matrix-hallpass /usr/local/bin/
+install -d -m 0700 /etc/matrix-hallpass/credentials
+install -m 0644 config.example.toml /etc/matrix-hallpass/config.toml   # then edit it
+install -m 0644 deploy/matrix-hallpass.service /etc/systemd/system/
+# put the password file (mode 0600, owned by root) in /etc/matrix-hallpass/credentials/
+# and uncomment LoadCredential=password in the unit for the first login
+# store_passphrase is optional (see Secrets)
+systemctl daemon-reload && systemctl enable --now matrix-hallpass
+#+end_src
+The state directory is ~/var/lib/matrix-hallpass~ (on disk: ~/var/lib/private/matrix-hallpass~). The recovery key lands in ~recovery-key~ there.
+
+Do not run ~setup~ as root for this unit. It would write the config and session files owned by root with mode 0600, and the unit's ~DynamicUser~ cannot read them. Use the ~password~ credential for the first login instead.
+
+* Run in a container
+The image is ~ghcr.io/ceearrbee/matrix-hallpass:0.1.0~. It is distroless, runs as user 65532, with a read-only root and no capabilities. State lives in the volume ~matrix-hallpass-data~ at ~/data~. ~just container~ builds ~localhost/matrix-hallpass:latest~; point ~Image=~ at it to use your own build.
+
+1. Run the setup wizard (above) once. It writes ~/data/config.toml~ and prints the recovery key.
+2. Start the bot with the Podman Quadlet unit, which has the watchdog and the same restart rules. Copy [[file:../deploy/matrix-hallpass.container][deploy/matrix-hallpass.container]] to ~~/.config/containers/systemd/~. Comment out the ~Secret=~ line and the config ~Volume=~ line. Set ~Exec=--config /data/config.toml~. Then:
+   #+begin_src sh
+   systemctl --user daemon-reload
+   systemctl --user enable --now matrix-hallpass
+   journalctl --user -u matrix-hallpass -f
+   #+end_src
+
+Without the wizard, put the config at ~~/.config/matrix-hallpass/config.toml~ (the Quadlet mounts it read-only) and create the secrets:
+#+begin_src sh
+podman secret create hallpass_password ./password
+# optional; uncomment its Secret= line:
+podman secret create hallpass_store_passphrase ./store_passphrase
+# only for an account with cross-signing; uncomment its Secret= line:
+podman secret create hallpass_recovery_key ./recovery_key
+#+end_src
+A new account gets a new recovery key in ~/data/recovery-key~ on first start. Copy it offline and delete it. To reach the file, use ~podman volume mount matrix-hallpass-data~ (rootless: inside ~podman unshare~).
+
+On a VPS, run ~loginctl enable-linger $USER~ once, so a rootless service keeps running after you log out. If Synapse runs on the same host, ~localhost~ inside the container is not the host. Use the homeserver's public ~https://~ URL, or host networking (~Network=host~ in the Quadlet).
+
+* Starting, stopping and exit codes
+- The bot tells systemd it is ready (~sd_notify~) after the first sync. In large rooms that can take minutes, because the bot loads all members. Both units set ~TimeoutStartSec=15min~.
+- ~--check-config~ checks the config /and reads the secrets/, then exits. Credentials from ~LoadCredential=~ only exist inside the unit. Outside it, set ~CREDENTIALS_DIRECTORY~ to a directory that holds them.
+- ~--dry-run~ runs the bot without kicking or banning anyone. All actions are logged and recorded as dry run. Dry run posts no notices. When it ends for a room (a reload or ~set dry_run off~), people who never saw a notice get a new full time limit and a notice.
+- Only one copy of the bot may use a state directory (~<state>/lock~).
+- If writing to SQLite fails (disk full, a volume gone read-only), the bot exits with code 1 and systemd restarts it. It then reads the events again from the last saved position.
+
+| code | meaning                                                                          | restarted by the units |
+|------+----------------------------------------------------------------------------------+------------------------|
+|    0 | clean stop (SIGTERM or SIGINT, also during login)                                | no                     |
+|    1 | runtime error, a failed SQLite write, or a failed encryption setup               | yes                    |
+|    2 | you must fix something (see below)                                               | no                     |
+|    3 | the access token was revoked, or the account is locked, suspended or deactivated | no                     |
+
+Exit code 2 means one of these:
+- bad arguments or config
+- a missing or unreadable secret
+- a second copy of the bot on the same state directory
+- a refused login
+- a ~state.db~ that is read-only or corrupt
+- a ~state.db~ with a schema version this build cannot read: use a build that reads it, or delete the file and restart. Deleting it drops pending checks, passes, exemptions and per-room settings.
+- a saved session whose SDK store holds no device (run ~setup~)
+
+Restart rules in both units:
+- Restart on failure, but never after exit 2 or 3 (~RestartPreventExitStatus=2 3~).
+- The wait starts at 10 seconds and grows to 5 minutes in 5 steps. This needs systemd 254.
+- They give up after 15 starts in 2 hours, about 55 minutes of failure at those waits. ~systemctl reset-failed~ clears this.
+- Before systemd 254 the wait stays at 10 seconds and the limit trips after about 2.5 minutes. Raise ~StartLimitBurst~ there.
+
+** After exit code 3
+For a revoked token, run ~matrix-hallpass setup~ again. It logs in and verifies the new device with your recovery key.
+
+Or: delete ~<state>/session.json~, provide the ~password~ and ~recovery_key~ credentials, and start the bot. It logs in as a new device and verifies it with the recovery key. It moves the old device's SDK store to ~<state>/sdk.old-<time>~; delete that once the new device works.
+
+If the account is locked, suspended or deactivated, a homeserver admin must restore it first. A new login fails until then.
+
+* Logs
+Logs go to stderr, as ~pretty~ or ~json~ (see ~[logging]~ in [[file:configuration.org][configuration]]). ~RUST_LOG~ overrides the level and the built-in filter, which hides the SDK's noisy HTTP logs. Message text is never logged.
+
+The optional log room gets a record of joins, passes, kicks, bans, setting changes, missing power and decryption problems. It gets at most 120 lines every 5 seconds.

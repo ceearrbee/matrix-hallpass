@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# cargo deny check: advisories, licenses, sources, bans.
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+# Each exception names why it is acceptable and when to drop it. Re-check on every
+# matrix-sdk upgrade.
+ignore = [
+    # SQLite < 3.54 page-cache read with a crafted db/-wal pair. Local only: the writer
+    # already owns the bot's 0700 state dir. matrix-sdk-sqlite 0.19.1 pins rusqlite 0.40;
+    # drop when matrix-sdk moves to rusqlite >= 0.41.
+    { id = "RUSTSEC-2026-0459", reason = "local-only; needs write access to the 0700 state dir; blocked on matrix-sdk-sqlite" },
+    # Unmaintained, no known vulnerability; used by matrix-sdk 0.19.1 with no safe upgrade.
+    { id = "RUSTSEC-2026-0319", reason = "unmaintained only; transitive via matrix-sdk 0.19.1" },
+    # Unmaintained, no known vulnerability; transitive via matrix-sdk 0.19.1 -> oauth2 5.0.0.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained only; transitive via matrix-sdk 0.19.1" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause",
+    "ISC", "Zlib", "Unicode-3.0", "MPL-2.0", "CDLA-Permissive-2.0", "OpenSSL",
+    "AGPL-3.0-or-later", "0BSD", "BSL-1.0", "CC0-1.0",
+]
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# No OpenSSL or native-tls: rustls only.
+deny = [{ name = "openssl" }, { name = "openssl-sys" }, { name = "native-tls" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

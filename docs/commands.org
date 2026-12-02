@@ -1,0 +1,108 @@
+#+title: matrix-hallpass commands
+#+options: toc:2
+
+You control the bot by sending messages in Matrix. Each command starts with ~command_prefix~, ~.hallpass~ by default.
+
+* Common tasks
+#+begin_src text
+.hallpass pending lobby          who in "lobby" has not passed yet
+.hallpass pass lobby @ann:example.org     let Ann in now
+.hallpass timeout lobby 15m      give new joiners 15 minutes
+.hallpass mode lobby code        ask for a random code
+.hallpass dryrun lobby off       start kicking for real
+.hallpass stats lobby            counts of checks and outcomes
+#+end_src
+
+* Which room a command acts on
+- Inside a watched room, a command acts on that room.
+- In the control room, name the room after the command word. Use its ID, alias, or the ~name~ from its ~[[room]]~ table: ~.hallpass pending lobby~.
+- With only one watched room, control-room commands act on it without a name.
+
+* Settings as commands
+Each setting is also a command. Without a value it shows the current value.
+#+begin_src text
+.hallpass dryrun off                     set dry_run
+.hallpass mode code                      the check type
+.hallpass mode count 3                   mode count with 3 messages
+.hallpass mode phrase "I agree"          mode phrase with that phrase
+.hallpass timeout 15m
+.hallpass welcome on                     post the join notice (notify)
+.hallpass message "{user}: welcome! Say something within {time}, or you will be removed."
+.hallpass kickmsg "Did not say hello in time"
+.hallpass passmsg "{user}: you're in, welcome!"   posted after someone answers; "" turns it off
+.hallpass preview kickmsg                shows the text filled with sample values
+.hallpass timeout                        shows: timeout = 15m * in lobby
+.hallpass timeout lobby 15m              names a room
+#+end_src
+
+Short names for settings:
+
+| short word | setting                 |
+|------------+-------------------------|
+| ~dryrun~   | ~dry_run~               |
+| ~welcome~  | ~notify~                |
+| ~message~  | ~notice_template~       |
+| ~groupmsg~ | ~group_notice_template~ |
+| ~passmsg~  | ~pass_template~         |
+| ~kickmsg~  | ~kick_reason~           |
+| ~fullmsg~  | ~overflow_reason~       |
+| ~banmsg~   | ~ban_reason~            |
+| ~attempts~ | ~max_attempts~          |
+
+* All commands
+| command                             | what it does                                                                                       |
+|-------------------------------------+----------------------------------------------------------------------------------------------------|
+| ~help~                              | list commands, the version and the source link                                                     |
+| ~status [room]~                     | state of the bot and the room                                                                      |
+| ~stats [room]~ / ~stats all~        | counts of checks and outcomes, one line per room                                                   |
+| ~pending [room]~                    | people who have not passed yet                                                                     |
+| ~pass [room] <user>~                | let a waiting person in now                                                                        |
+| ~kick [room] <user>~                | remove a person now                                                                                |
+| ~ban [room] <user>~                 | ban a person now                                                                                   |
+| ~exempt~ / ~unexempt [room] <user>~ | never check this person / check them again                                                         |
+| ~exemptions [room]~                 | list people exempted by command                                                                    |
+| ~forget [room] <user>~              | drop a person's earlier pass                                                                       |
+| ~set [room] <key> <value>~          | change a room setting (saved in SQLite)                                                            |
+| ~unset [room] <key>~                | undo a room setting change                                                                         |
+| ~reset [room]~                      | undo all of the room's setting changes                                                             |
+| ~config [room]~ / ~config bot~      | a room's settings, ~*~ marks values changed by command; ~bot~: the bot settings and defaults       |
+| ~<setting> [room] [value]~          | set a setting, or show it without a value                                                          |
+| ~enable [room]~ / ~disable [room]~  | turn checks on or off for the room                                                                 |
+| ~rooms~                             | list watched rooms and where each comes from (config file or ~watch~)                              |
+| ~preview [room] [text]~             | show ~message~, ~groupmsg~, ~passmsg~, ~kickmsg~, ~fullmsg~ or ~banmsg~ filled with sample values  |
+| ~watch <#alias or !id> [name]~      | watch a room; the bot joins it; saved in SQLite; at most 100 rooms in all                          |
+| ~unwatch <room>~                    | stop watching a room added with ~watch~; waiting people are let in; the bot stays in the room      |
+| ~rename <room> <name>~ / ~off~      | set or clear a room's command name; saved in SQLite; wins over the file's ~name~                   |
+| ~summary [HH:MM / off / default]~   | show or set ~daily_summary~ (UTC); ~default~ goes back to the config file value                    |
+| ~summary now~                       | post the last 24 hours' summary to the log room now (here, when there is no log room)              |
+| ~maxpending [N / default]~          | show or set ~max_pending_per_room~                                                                 |
+| ~dryrun all [on / off / default]~   | show or set ~[bot] dry_run~ for every room; ~--dry-run~ still keeps it on                          |
+| ~version~                           | version, git revision, target and compiler of the build                                            |
+
+* Adding and removing rooms from Matrix
+- Rooms added with ~watch~ stay after restarts and reloads. Their settings come from ~[defaults]~ and ~set~.
+- A ~[[room]]~ table in the config file for the same room wins over the saved one.
+- ~unwatch~ refuses rooms from the config file. Remove the table and reload instead.
+- ~watch~ refuses the control room and the log room.
+- ~rename~ names any watched room. Names must be unique. ~off~ removes a name, even one from the config file.
+
+* Who may run commands
+- Anyone in ~admins~ may run every command, with no rate limit.
+- Anyone whose power level in a room is at least ~command_power_level~ (50 by default) may run commands for that room. In the control room, they still need that power level in the room they name.
+- These commands need ~admins~: ~config bot~, ~stats all~, ~rooms~, ~watch~, ~unwatch~, ~rename~, ~summary~, ~maxpending~, ~dryrun all~. Inside a watched room they are refused, and ~config~ shows that room.
+- ~version~ answers anyone who may run commands.
+- The log room only receives records. It does not take commands, unless it is also the control room.
+- Anyone else gets no reply. One exception: a user with ~command_power_level~ in the control room gets ~help~.
+- Each sender may send 5 commands at once, then one every 2 seconds.
+
+* Setting values
+- ~set~ takes the room settings listed in [[file:configuration.org][configuration.org]], section "Room settings".
+- Global settings (~[bot]~, ~[defaults]~, the room list) come from the config file. Edit the file and send ~SIGHUP~ (~systemctl reload matrix-hallpass~).
+- Three ~[bot]~ settings also have commands: ~summary~, ~maxpending~ and ~dryrun all~. Their values are saved in SQLite and win over the file across reloads and restarts. ~config bot~ marks them with ~*~. ~default~ drops the saved value.
+- A reload that changes ~homeserver~, ~user_id~ or ~state_dir~ is refused until a restart. ~--dry-run~ stays on.
+- On/off values: ~on~ / ~off~, ~true~ / ~false~, ~yes~ / ~no~, or ~1~ / ~0~.
+- Times: ~90s~, ~10m~, ~1h30m~, ~2d~.
+- Lists are separated by spaces.
+- Values with spaces go in double quotes: ~.hallpass set phrase "I have read the rules"~.
+- When the phrase changes, people already waiting may answer with the old phrase or the new one.
+- A new ~max_attempts~ applies at once to people already waiting. Other settings apply to new joins.

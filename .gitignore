@@ -1,0 +1,17 @@
+/target
+/data
+__pycache__/
+.ruff_cache/
+*~
+# Local run state and secrets: never commit.
+/config.toml
+session.json
+recovery-key
+/credentials/
+password
+store_passphrase
+store-passphrase
+recovery_key
+recovery-key.*
+# Local agent notes.
+/CLAUDE.md

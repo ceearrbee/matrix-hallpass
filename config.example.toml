@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# matrix-hallpass configuration. Unknown keys are errors.
+# Check a file with: matrix-hallpass --config FILE --check-config
+
+[matrix]
+homeserver = "https://matrix.example.org"   # https only (http is allowed for localhost)
+user_id = "@hallpass:example.org"
+device_name = "matrix-hallpass"
+# Secrets are files, never values in this file. Under systemd, leave these unset and
+# use LoadCredential= (the bot reads $CREDENTIALS_DIRECTORY/<name>). A file must have no
+# group or other permissions (mode 0600 or 0400) and belong to the bot's user; systemd
+# credentials owned by root may be group-readable. Or run `matrix-hallpass setup`.
+# password_file = "/etc/matrix-hallpass/credentials/password"            # first login only
+# store_passphrase_file = "/etc/matrix-hallpass/credentials/store_passphrase"  # >= 16 chars;
+#   if omitted, a passphrase is auto-generated in <state_dir>/store-passphrase (mode 0600)
+# recovery_key_file = "/etc/matrix-hallpass/credentials/recovery_key"    # existing cross-signing only
+
+[bot]
+# state_dir = "/var/lib/matrix-hallpass"   # default: $STATE_DIRECTORY, else ./data
+command_prefix = ".hallpass"
+# A private room for operators. Commands there must name the room: `.hallpass pending !id:server`.
+# control_room = "!control:example.org"
+# Audit trail (joins, passes, kicks, bans, setting changes). Can be Draupnir's management room.
+# log_room = "!log:example.org"
+# When true, commands run only in the control room or in the watched room they concern (no DMs).
+admin_room_only = true
+# Can run every command and invite the bot. Room moderators (power level >=
+# command_power_level in the target room) can run commands for that room.
+admins = ["@you:example.org"]
+command_power_level = 50
+# The next three keys can also be changed from Matrix (`maxpending`, `dryrun all`,
+# `summary`). Those values are stored and win over this file until `... default`;
+# `config bot` marks them with *.
+# Raid guard: beyond this many pending joiners in one room, new joiners are removed
+# at once, unchallenged (the room's door is shut until the pending set drains; a
+# raider can trigger this). It also caps the "left before passing" records kept per
+# room. Overflow removals never count toward a ban. The log room gets one alert per raid.
+max_pending_per_room = 5000
+# Simulate removals without kicking or banning users on the server (--dry-run forces it on).
+dry_run = false
+# Post the last 24 h of stats per room to the log room each day at this UTC time.
+# daily_summary = "09:00"
+
+[logging]
+format = "pretty"   # or "json"
+level = "info"      # RUST_LOG overrides
+
+# Defaults for every room. Each [[room]] may override any of these keys.
+[defaults]
+enabled = true
+# Dry run for this room only (see bot.dry_run).
+dry_run = false
+mode = "any"                # any | count | phrase | code
+timeout = "10m"             # 10s .. 7d
+count = 3                   # mode = "count"
+# phrase = "I agree to the rules"   # mode = "phrase"; compared ignoring case, spacing, quotes
+max_attempts = 0            # wrong phrase/code answers before removal (0 = no limit)
+notify = true               # post a challenge notice on join
+# notice_template = "{user}: reply with {code} within {timeout}"   # also {time} {phrase} {count}
+# group_notice_template = "Welcome! Please say something within {time}."   # many joiners at once
+# pass_template = "{user}: you're in, welcome!"   # posted after someone answers; default off
+redact_replies = false      # redact the joiner's answers once resolved
+redact_challenge = true     # redact the challenge notice once everyone in it is resolved
+kick_reason = "Did not complete the room check in time"
+# overflow_reason = "The room is busy, please try again later"   # default: kick_reason
+ban_after = 0               # ban on the Nth removal within ban_window (0 = never ban, 1 = ban at once)
+ban_window = "24h"
+ban_reason = "Repeatedly failed the room check"
+exempt_power_above = 0      # skip joiners whose power level is above this
+remember_passed = true      # someone who passed once is not checked again
+exempt_invited = true       # skip joiners invited by someone with power above exempt_power_above;
+                            # in invite-only rooms, set false or all invited joiners skip the check
+allow_users = []            # e.g. ["@friend:example.org"]
+allow_servers = []          # e.g. ["example.org"]; also useful for bridge servers
+
+[[room]]
+id = "!abcdefg:example.org"
+name = "lobby"              # optional; commands can say `.hallpass timeout lobby 15m`
+mode = "code"
+timeout = "5m"
+max_attempts = 3
+ban_after = 3
+
+# [[room]]
+# id = "!other:example.org"
+# mode = "phrase"
+# phrase = "I have read the rules"
+# dry_run = true

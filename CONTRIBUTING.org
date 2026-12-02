@@ -1,0 +1,43 @@
+#+title: Contributing
+
+Bug reports and pull requests are welcome. For a security problem, see [[file:SECURITY.org][SECURITY.org]] instead.
+
+* Before you send a change
+#+begin_src sh
+just check        # cargo fmt --check, clippy (pedantic, -D warnings), cargo test, cargo deny check
+#+end_src
+The toolchain is pinned in ~rust-toolchain.toml~. ~cargo deny~ comes from ~cargo install --locked cargo-deny~. CI runs the same steps.
+
+If you touch the engine, syncing, removal or commands, also run the end-to-end test:
+#+begin_src sh
+just e2e          # throwaway Synapse in podman on 127.0.0.1:18008 + the release binary, real E2EE included
+E2E_RUST_LOG="" just e2e   # same, with the shipped log filter (expect 0 ERROR lines in target/e2e/bot.log)
+just faults       # crash replay, second instance, outage, hang, revoked token, bad config, read-only state
+E2E_RATELIMITS=default just faults   # raids under Synapse's default rate limits, without and with the override
+just load         # LOAD_N joiners per room (default 300): kick latency, notice count, peak RSS
+#+end_src
+They need podman, and the network once to pull the Synapse image (pinned in ~tests/e2e.sh~; ~SYNAPSE_IMAGE~ overrides it). ~PODMAN~ sets the podman command (default ~podman~, or ~host-spawn podman~ inside a Fedora toolbox when ~podman~ is not on ~PATH~).
+
+The e2e test uses real encrypted rooms: ~examples/e2e_client.rs~ is a small matrix-sdk client that joins, reads the bot's encrypted notices and answers encrypted. ~tests/harness.py~ holds the helpers the three Python scripts share. ~FAULTS_ONLY=crash,stop~ runs some fault scenarios; ~E2E_BIN=PATH~ tests a given binary instead of building one. In CI, the fault tests run by hand: /Run workflow/ on ~ci~ with /faults/ ticked.
+
+* Releasing
+1. Set ~version~ in ~Cargo.toml~ (a prerelease is ~0.2.0-rc.1~, tagged ~v0.2.0-rc.1~), move the CHANGELOG entry out of "unreleased", commit.
+2. Tag and push the tag. ~release.yml~ runs the tests and e2e again, builds and smoke-tests the binary, then builds and smoke-tests the image and pushes it as ~:<version>~ only, and makes a *draft* release.
+3. Check the draft (assets, notes, the image reference) and publish it. A new GHCR package starts private: make it public once, in the package settings. Publishing a final release runs ~latest.yml~, which moves the image's ~:latest~ to that version; a prerelease never does.
+
+* Ground rules for the code
+- ~engine.rs~ is a single task that owns all state. Homeserver requests run in ~actions.rs~ and come back over a channel, matched by join event ID and phase. The engine itself awaits local SDK reads (power levels), ~/members~ in ~seed_joined_members~ (each under ~ENGINE_OP_TIMEOUT~, 30 s) and its own SQLite reads and writes.
+- Never trust ~origin_server_ts~ for live events.
+- Never log message bodies.
+- Everything a moderator or a remote user controls is bounded (see the constants in ~config.rs~).
+- Add a test for every fix. Engine tests use ~Actions::recording~ and need no network.
+- ~unsafe~ is forbidden.
+
+* Docs and website
+- ~README.org~ is the short overview. The user docs are in ~docs/~: how it works, install, commands, configuration.
+- Keep ~docs/configuration.org~ in step with ~src/config.rs~, and ~docs/commands.org~ with ~src/commands.rs~.
+- ~site/index.html~ is the landing page: one file, no JavaScript. ~pages.yml~ publishes ~site/~ to GitHub Pages on a push that changes it.
+- Write plain English: short sentences, one fact each, numbers and setting names over adjectives.
+
+* Licence
+By contributing, you agree that your contribution is licensed under the AGPL-3.0-or-later, the licence of this project. New source files start with ~SPDX-License-Identifier: AGPL-3.0-or-later~.

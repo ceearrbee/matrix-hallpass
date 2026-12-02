@@ -1,0 +1,85 @@
+#+title: matrix-hallpass configuration
+#+options: toc:2
+
+The config is one TOML file. [[file:../config.example.toml][config.example.toml]] has every key with a comment. Unknown keys are errors.
+
+- Check a file: ~matrix-hallpass --config FILE --check-config~.
+- Without ~--config~ the bot reads ~/etc/matrix-hallpass/config.toml~ if it exists, else ~config.toml~ in the state directory.
+- After an edit, send ~SIGHUP~ (~systemctl reload matrix-hallpass~). The bot reloads the file without a restart.
+
+* ~[matrix]~: the bot's account
+| key                     | default                                   | notes                                                                   |
+|-------------------------+-------------------------------------------+-------------------------------------------------------------------------|
+| ~homeserver~            | required                                  | https only (http only for localhost)                                    |
+| ~user_id~               | required                                  | the bot's Matrix ID                                                     |
+| ~device_name~           | ~matrix-hallpass~                         | 1 to 100 bytes                                                          |
+| ~password_file~         | ~$CREDENTIALS_DIRECTORY/password~         | first login only                                                        |
+| ~store_passphrase_file~ | ~$CREDENTIALS_DIRECTORY/store_passphrase~ | optional; at least 16 characters; made for you if left out              |
+| ~recovery_key_file~     | ~$CREDENTIALS_DIRECTORY/recovery_key~     | used if present; only for an account that already has cross-signing     |
+
+See [[file:install.org][install.org]], section "Secrets", for file permissions.
+
+* ~[bot]~: the bot as a whole
+| key                    | default                        | limits and notes                                                                       |
+|------------------------+--------------------------------+----------------------------------------------------------------------------------------|
+| ~state_dir~            | ~$STATE_DIRECTORY~ or ~./data~ | created with mode 0700                                                                 |
+| ~command_prefix~       | ~.hallpass~                    | 1 to 16 bytes, no spaces                                                               |
+| ~control_room~         | none                           | private room for operators; commands there must name the room; cannot be watched       |
+| ~log_room~             | none                           | gets the record of what the bot did; may be Draupnir's management room; cannot be watched |
+| ~admin_room_only~      | ~true~                         | commands only in the control room or in the watched room they act on; no DMs           |
+| ~admins~               | ~[]~                           | may run every command and invite the bot                                               |
+| ~command_power_level~  | 50                             | room power needed to run commands for that room; 1 to 9007199254740991 (2^53 - 1)      |
+| ~max_pending_per_room~ | 5000                           | 1 to 1,000,000; the raid cap; command: ~maxpending~                                    |
+| ~dry_run~              | ~false~                        | dry run for every room; ~--dry-run~ forces it on; command: ~dryrun all~                |
+| ~daily_summary~        | none (off)                     | UTC time like ~"09:00"~: posts the last 24 hours of ~stats~ per room to the log room each day; command: ~summary~ |
+
+* ~[logging]~
+| key      | default    | notes                                                                                                                |
+|----------+------------+----------------------------------------------------------------------------------------------------------------------|
+| ~format~ | ~"pretty"~ | or ~"json"~                                                                                                          |
+| ~level~  | ~"info"~   | a log filter such as ~info~ or ~warn,matrix_sdk=error~; ~--check-config~ rejects a bad one; ~RUST_LOG~ overrides it |
+
+* Room settings: ~[defaults]~ and ~[[room]]~
+~[defaults]~ applies to every room. Each ~[[room]]~ table needs an ~id~ (a room ID). It may have a ~name~ for commands: 1 to 32 characters of ~a-z~, ~0-9~, ~-~ and ~_~, and not a command or setting word. It may change any key below.
+
+When the same setting is set in several places, the later one in this list wins:
+1. the built-in default
+2. ~[defaults]~
+3. the room's ~[[room]]~ table
+4. a ~set~ command in Matrix
+
+| key                     | default                                   | limits and notes                                                                                      |
+|-------------------------+-------------------------------------------+-------------------------------------------------------------------------------------------------------|
+| ~enabled~               | ~true~                                    |                                                                                                       |
+| ~dry_run~               | ~false~                                   | dry run for this room only                                                                            |
+| ~mode~                  | ~"any"~                                   | ~any~, ~count~, ~phrase~ or ~code~                                                                    |
+| ~timeout~               | ~10m~                                     | 10s to 7d                                                                                             |
+| ~count~                 | 3                                         | 1 to 100 (mode ~count~)                                                                               |
+| ~phrase~                | none                                      | needed for mode ~phrase~; up to 200 characters                                                        |
+| ~max_attempts~          | 0                                         | 0 to 100 wrong answers before removal; 0 = no limit                                                   |
+| ~notify~                | ~true~                                    | post a notice when someone joins                                                                      |
+| ~notice_template~       | built in                                  | the join notice; up to 2000 bytes; ~{user}~ ~{code}~ ~{timeout}~ (or ~{time}~) ~{phrase}~ ~{count}~    |
+| ~group_notice_template~ | built in                                  | one notice for many joiners at once (a raid); names nobody; ~{time}~ ~{phrase}~ ~{count}~              |
+| ~pass_template~         | none (off)                                | posted after someone answers; up to 2000 bytes; ~{user}~ up to 8 times; one message names up to 25 people |
+| ~redact_replies~        | ~false~                                   | delete the joiner's answers once they pass or are removed                                             |
+| ~redact_challenge~      | ~true~                                    | delete the notice once everyone in it has passed or been removed                                      |
+| ~kick_reason~           | "Did not complete the room check in time" | up to 500 bytes                                                                                       |
+| ~overflow_reason~       | ~kick_reason~                             | kick reason while the room is over ~max_pending_per_room~; up to 500 bytes                            |
+| ~ban_after~             | 0                                         | 0 to 1000; ban on the Nth removal within ~ban_window~; 1 = ban at once; 0 = never                     |
+| ~ban_window~            | ~24h~                                     | up to 365d                                                                                            |
+| ~ban_reason~            | "Repeatedly failed the room check"        | up to 500 bytes                                                                                       |
+| ~exempt_power_above~    | 0                                         | 0 to 9007199254740991 (2^53 - 1); joiners with a higher power level skip the check                    |
+| ~remember_passed~       | ~true~                                    | someone who passed once is not checked again                                                          |
+| ~exempt_invited~        | ~true~                                    | skip joiners invited by someone with power above ~exempt_power_above~; see [[file:how-it-works.org][how-it-works.org]] for invite-only rooms |
+| ~allow_users~           | ~[]~                                      | up to 1000 Matrix IDs                                                                                 |
+| ~allow_servers~         | ~[]~                                      | up to 1000 server names (useful for bridges)                                                          |
+
+* Fixed values
+These have no config key. They are constants in ~src/config.rs~.
+- 2 minutes: the time left to someone whose deadline passed while the bot was down, or who rejoined after their deadline.
+- 1 hour: a join first seen more than this long after it happened is not checked.
+- 4: requests to the homeserver at the same time.
+- 2 seconds: joins within this window share one notice.
+- 5 seconds: how often the bot posts to the log room.
+- 30 days: how long ~stats~ records are kept.
+- ~m.room.message~, ~m.sticker~ and events the bot cannot decrypt: the events that count in modes ~any~ and ~count~.

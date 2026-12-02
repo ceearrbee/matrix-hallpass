@@ -1,0 +1,857 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Command parsing and the runtime setting editor. Execution lives in the engine.
+
+use std::time::Duration;
+
+use matrix_sdk::ruma::{OwnedRoomAliasId, OwnedRoomId, OwnedServerName, OwnedUserId};
+
+use crate::config::{Mode, PolicyLayer};
+use crate::duration;
+
+pub const MAX_COMMAND_LEN: usize = 2048;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RoomRef {
+    Id(OwnedRoomId),
+    Alias(OwnedRoomAliasId),
+    /// A `name` from the room's `[[room]]` table, lower case.
+    Name(String),
+}
+
+pub fn parse_room_ref(s: &str) -> Result<RoomRef, String> {
+    let s = s.trim();
+    if s.starts_with('#') {
+        OwnedRoomAliasId::try_from(s).map(RoomRef::Alias).map_err(|_| "bad room alias".into())
+    } else {
+        OwnedRoomId::try_from(s)
+            .map(RoomRef::Id)
+            .map_err(|_| "expected a room ID (!abc:example.org) or alias (#room:example.org)".into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cmd {
+    Help,
+    Status,
+    Stats {
+        all: bool,
+    },
+    Pending,
+    Pass(OwnedUserId),
+    Kick(OwnedUserId),
+    Ban {
+        user: OwnedUserId,
+    },
+    Exempt(OwnedUserId),
+    Unexempt(OwnedUserId),
+    Exemptions,
+    Forget(OwnedUserId),
+    /// Keys and values, applied together (`mode count 3` sets two).
+    Set(Vec<(String, String)>),
+    /// Show one setting (`timeout` with no value).
+    Get(String),
+    /// Show a text setting filled in with sample values: the setting's key.
+    Preview(String),
+    Unset(String),
+    Reset,
+    /// `bot`: the bot settings and defaults (admins) instead of a room's settings.
+    Config {
+        bot: bool,
+    },
+    RoomList,
+    Enable,
+    Disable,
+    /// Watch a room (an ID or alias), with an optional short name.
+    Watch {
+        room: RoomRef,
+        name: Option<String>,
+    },
+    /// Stop watching a room added with `watch`.
+    Unwatch(RoomRef),
+    /// Give a watched room a command name, or none.
+    Rename {
+        room: RoomRef,
+        name: Option<String>,
+    },
+    /// `[bot] daily_summary`: `Some` is `HH:MM`, `None` is off.
+    Summary(Change<Option<String>>),
+    /// Post the last 24 hours' summary now.
+    SummaryNow,
+    /// `[bot] max_pending_per_room`.
+    MaxPending(Change<usize>),
+    /// `[bot] dry_run`, for every room.
+    DryRunAll(Change<bool>),
+    Version,
+}
+
+/// What a command does to a bot setting stored over the config file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change<T> {
+    Show,
+    Set(T),
+    /// Drop the stored value: the config file's applies again.
+    Default,
+}
+
+impl<T> Change<T> {
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Change<U> {
+        match self {
+            Change::Show => Change::Show,
+            Change::Set(v) => Change::Set(f(v)),
+            Change::Default => Change::Default,
+        }
+    }
+}
+
+/// `matrix-hallpass <version> (<revision>, <target>, <rustc>)`, from `build.rs`.
+pub fn version_line() -> String {
+    format!(
+        "matrix-hallpass {} ({}, {}, {})",
+        env!("CARGO_PKG_VERSION"),
+        env!("HALLPASS_BUILD_REVISION"),
+        env!("HALLPASS_BUILD_TARGET"),
+        env!("HALLPASS_BUILD_RUSTC"),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parsed {
+    pub cmd: Cmd,
+    pub room: Option<RoomRef>,
+}
+
+/// The `help` reply, with the configured prefix and room names in the examples. The
+/// last line names the source, which AGPL-3.0 section 13 asks a network service to offer
+/// its users; a fork that changes `repository` in `Cargo.toml` points at its own source.
+pub fn help(prefix: &str, rooms: &[String]) -> String {
+    let p = prefix;
+    let room_note = if rooms.is_empty() {
+        "In the control room, put the room ID after the command when more than one room is watched:\n  \
+         {p} pending !abc:example.org"
+            .replace("{p}", p)
+    } else {
+        format!(
+            "In the control room, name the room after the command when more than one room is watched \
+             (rooms: {}):\n  {p} pending {}",
+            rooms.join(", "),
+            rooms[0]
+        )
+    };
+    format!(
+        "\
+Room settings (dry run, check type, timeout, messages):
+  {p} dryrun on|off               only log, never kick (start here)
+  {p} mode any|count|phrase|code  the check: any message, N messages, a phrase, a code
+  {p} mode count 3                mode with its value
+  {p} mode phrase \"I agree\"
+  {p} timeout 15m                 time to pass (30s, 15m, 2h, 1d)
+  {p} welcome on|off              post the join message
+  {p} message \"{{user}}: hi! say something within {{time}}\"
+                                  join message; also {{code}} {{phrase}} {{count}}
+  {p} kickmsg \"Text\"              kick reason shown to the user
+  {p} banmsg \"Text\"               ban reason
+  {p} fullmsg \"Text\"              kick reason while the room is full (raid)
+  {p} groupmsg \"Text\"             message for many joiners at once; {{time}} {{count}} {{phrase}}
+  {p} passmsg \"Welcome, {{user}}!\"  message after someone answers (empty: off)
+  {p} unset message               back to the config file (or built-in) text
+  {p} timeout                     show a setting's current value
+  {p} config                      show all settings of the room
+  {p} set <key> <value> / unset <key> / reset   any setting; reset clears all changes
+  {p} enable / disable            turn checks on or off
+
+People:
+  {p} pending                     who has not passed yet
+  {p} pass @user:server           let someone in now
+  {p} kick @user:server / ban @user:server
+  {p} exempt @user:server / unexempt / exemptions
+  {p} forget @user:server         check them again on their next join
+
+Overview:
+  {p} status / stats [all] / rooms / config bot
+  {p} preview [message|groupmsg|passmsg|kickmsg|fullmsg|banmsg]   a text as it would be posted
+
+Rooms (bot admins):
+  {p} watch #room:server [name]   watch a room; the bot joins it
+  {p} unwatch name                stop watching a room added with watch
+  {p} rename room newname|off     set or clear a room's command name
+
+Bot settings (bot admins; stored, they override the config file):
+  {p} summary [HH:MM|off|default] daily summary time (UTC) in the log room
+  {p} summary now                 post the last 24 hours' summary now
+  {p} maxpending [N|default]      most pending joiners per room
+  {p} dryrun all [on|off|default] dry run in every room
+  {p} version                     version and build
+
+{room_note}
+Setting names: {keys}
+
+matrix-hallpass {ver} ({rev}; AGPL-3.0-or-later). Source: {src}",
+        keys = KEYS.join(", "),
+        ver = env!("CARGO_PKG_VERSION"),
+        rev = env!("HALLPASS_BUILD_REVISION"),
+        src = env!("CARGO_PKG_REPOSITORY"),
+    )
+}
+
+/// Words a short command can use for a setting.
+const ALIASES: &[(&str, &str)] = &[
+    ("dryrun", "dry_run"),
+    ("dry-run", "dry_run"),
+    ("welcome", "notify"),
+    ("message", "notice_template"),
+    ("kickmsg", "kick_reason"),
+    ("groupmsg", "group_notice_template"),
+    ("passmsg", "pass_template"),
+    ("fullmsg", "overflow_reason"),
+    ("banmsg", "ban_reason"),
+    ("attempts", "max_attempts"),
+];
+
+/// Command words, so a room name cannot shadow one.
+const VERBS: &[&str] = &[
+    "help",
+    "status",
+    "stats",
+    "pending",
+    "pass",
+    "kick",
+    "ban",
+    "exempt",
+    "unexempt",
+    "exemptions",
+    "forget",
+    "enable",
+    "disable",
+    "reset",
+    "config",
+    "rooms",
+    "set",
+    "unset",
+    "all",
+    "bot",
+    "preview",
+    "watch",
+    "unwatch",
+    "rename",
+    "summary",
+    "maxpending",
+    "version",
+    // `rename ROOM off` clears a name.
+    "off",
+];
+
+/// Settings `preview` can show: the texts the bot posts or gives as a reason.
+const PREVIEWABLE: &[&str] =
+    &["notice_template", "group_notice_template", "pass_template", "kick_reason", "overflow_reason", "ban_reason"];
+
+/// The short word for a setting (`message` for `notice_template`), else the key.
+pub fn short_name(key: &str) -> &str {
+    ALIASES.iter().find(|(a, k)| *k == key && !a.contains(['-', '_'])).map_or(key, |(a, _)| a)
+}
+
+/// The setting a word names: a key or one of its aliases.
+pub fn setting_key(word: &str) -> Option<&'static str> {
+    let w = word.to_ascii_lowercase();
+    KEYS.iter().copied().find(|k| *k == w).or_else(|| ALIASES.iter().find(|(a, _)| *a == w).map(|(_, k)| *k))
+}
+
+/// Whether `word` is a command, setting or alias (room names may not be).
+pub fn is_reserved_word(word: &str) -> bool {
+    VERBS.contains(&word) || setting_key(word).is_some()
+}
+
+/// `mode count 3` and `mode phrase TEXT` set the mode and its value together.
+fn set_pairs(key: &str, value: &str) -> Vec<(String, String)> {
+    if key == "mode"
+        && let Some((m, rest)) = value.split_once(' ')
+        && matches!(m.to_ascii_lowercase().as_str(), "count" | "phrase")
+        && !rest.trim().is_empty()
+    {
+        let m = m.to_ascii_lowercase();
+        return vec![("mode".into(), m.clone()), (m, rest.trim().to_owned())];
+    }
+    vec![(key.to_owned(), value.to_owned())]
+}
+
+/// Split on whitespace; `"double quotes"` group, `\"` escapes inside quotes.
+fn tokenize(s: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut have = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                have = true;
+            }
+            '\\' if in_quotes => match chars.next() {
+                Some(n) => cur.push(n),
+                None => return Err("dangling backslash".into()),
+            },
+            c if c.is_whitespace() && !in_quotes => {
+                if have {
+                    out.push(std::mem::take(&mut cur));
+                    have = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                have = true;
+            }
+        }
+    }
+    if in_quotes {
+        return Err("unclosed quote".into());
+    }
+    if have {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+/// `None` when the body is not addressed to the bot. `Some(Err)` is a usage error
+/// for an authorised sender. `rooms` holds the configured room names.
+pub fn parse(body: &str, prefix: &str, rooms: &[String]) -> Option<Result<Parsed, String>> {
+    let rest = body.strip_prefix(prefix)?;
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    Some(parse_rest(rest, prefix, rooms))
+}
+
+fn parse_rest(rest: &str, prefix: &str, rooms: &[String]) -> Result<Parsed, String> {
+    if rest.len() > MAX_COMMAND_LEN {
+        return Err("command too long".into());
+    }
+    let tokens = tokenize(rest)?;
+    let mut it = tokens.into_iter().peekable();
+    let verb = it.next().unwrap_or_else(|| "help".to_owned()).to_ascii_lowercase();
+    // `watch`, `unwatch` and `rename` take a room as an argument, not a target; the bot
+    // settings and `version` take none.
+    let room = match it.peek() {
+        _ if matches!(verb.as_str(), "watch" | "unwatch" | "rename" | "summary" | "maxpending" | "version") => None,
+        // `dryrun all`: the global setting. `all` cannot be a room name.
+        Some(t) if setting_key(&verb) == Some("dry_run") && t.eq_ignore_ascii_case("all") => None,
+        Some(t) if t.starts_with('!') || t.starts_with('#') => Some(parse_room_ref(&it.next().unwrap_or_default())?),
+        Some(t) if rooms.iter().any(|r| r.eq_ignore_ascii_case(t)) => {
+            Some(RoomRef::Name(it.next().unwrap_or_default().to_ascii_lowercase()))
+        }
+        _ => None,
+    };
+    let args: Vec<String> = it.collect();
+    let user = |args: &[String]| -> Result<OwnedUserId, String> {
+        match args {
+            [u] => OwnedUserId::try_from(u.as_str()).map_err(|_| format!("`{u}` is not a user ID (@name:server)")),
+            _ => Err(format!("usage: {verb} [room] <@user:server>")),
+        }
+    };
+    let key_of = |k: &str| -> Result<String, String> {
+        setting_key(k).map(str::to_owned).ok_or_else(|| format!("unknown setting `{k}`; settings: {}", KEYS.join(", ")))
+    };
+    let none = |args: &[String]| if args.is_empty() { Ok(()) } else { Err(format!("`{verb}` takes no arguments")) };
+    let cmd = match verb.as_str() {
+        "help" => Cmd::Help,
+        "status" => none(&args).map(|()| Cmd::Status)?,
+        "stats" => match args.as_slice() {
+            [] => Cmd::Stats { all: false },
+            [a] if a.eq_ignore_ascii_case("all") => Cmd::Stats { all: true },
+            _ => return Err("usage: stats [room|all]".into()),
+        },
+        "pending" => none(&args).map(|()| Cmd::Pending)?,
+        "pass" => Cmd::Pass(user(&args)?),
+        "kick" => Cmd::Kick(user(&args)?),
+        "ban" => Cmd::Ban { user: user(&args)? },
+        "exempt" => Cmd::Exempt(user(&args)?),
+        "unexempt" => Cmd::Unexempt(user(&args)?),
+        "exemptions" => none(&args).map(|()| Cmd::Exemptions)?,
+        "forget" => Cmd::Forget(user(&args)?),
+        "enable" => none(&args).map(|()| Cmd::Enable)?,
+        "disable" => none(&args).map(|()| Cmd::Disable)?,
+        "reset" => none(&args).map(|()| Cmd::Reset)?,
+        "config" => match args.as_slice() {
+            [] => Cmd::Config { bot: false },
+            [a] if a.eq_ignore_ascii_case("bot") => Cmd::Config { bot: true },
+            _ => return Err(format!("usage: {prefix} config [room|bot]")),
+        },
+        "rooms" => none(&args).map(|()| Cmd::RoomList)?,
+        "watch" => {
+            let usage = || format!("usage: {prefix} watch <#room:server|!id:server> [name]");
+            let (r, name) = match args.as_slice() {
+                [r] => (r, None),
+                [r, n] => {
+                    let n = n.to_ascii_lowercase();
+                    crate::config::check_room_name(&n)?;
+                    (r, Some(n))
+                }
+                _ => return Err(usage()),
+            };
+            if !(r.starts_with('!') || r.starts_with('#')) {
+                return Err(usage());
+            }
+            Cmd::Watch { room: parse_room_ref(r)?, name }
+        }
+        "unwatch" => match args.as_slice() {
+            [r] if r.starts_with('!') || r.starts_with('#') => Cmd::Unwatch(parse_room_ref(r)?),
+            [r] if rooms.iter().any(|n| n.eq_ignore_ascii_case(r)) => {
+                Cmd::Unwatch(RoomRef::Name(r.to_ascii_lowercase()))
+            }
+            _ => return Err(format!("usage: {prefix} unwatch <name|#room:server|!id:server>")),
+        },
+        "rename" => {
+            let usage = || format!("usage: {prefix} rename <room> <newname|off>");
+            let [r, n] = args.as_slice() else { return Err(usage()) };
+            let room = if r.starts_with('!') || r.starts_with('#') {
+                parse_room_ref(r)?
+            } else if rooms.iter().any(|n| n.eq_ignore_ascii_case(r)) {
+                RoomRef::Name(r.to_ascii_lowercase())
+            } else {
+                return Err(usage());
+            };
+            let name = if n.eq_ignore_ascii_case("off") {
+                None
+            } else {
+                let n = n.to_ascii_lowercase();
+                crate::config::check_room_name(&n)?;
+                Some(n)
+            };
+            Cmd::Rename { room, name }
+        }
+        "summary" => match args.as_slice() {
+            [] => Cmd::Summary(Change::Show),
+            [a] if a.eq_ignore_ascii_case("now") => Cmd::SummaryNow,
+            [a] if a.eq_ignore_ascii_case("off") => Cmd::Summary(Change::Set(None)),
+            [a] if a.eq_ignore_ascii_case("default") => Cmd::Summary(Change::Default),
+            [a] if crate::config::parse_time_of_day(a).is_some() => Cmd::Summary(Change::Set(Some(a.clone()))),
+            _ => return Err(format!("usage: {prefix} summary [HH:MM|off|default|now] (UTC, e.g. 09:00)")),
+        },
+        "maxpending" => {
+            let max = crate::config::MAX_PENDING_PER_ROOM;
+            match args.as_slice() {
+                [] => Cmd::MaxPending(Change::Show),
+                [a] if a.eq_ignore_ascii_case("default") => Cmd::MaxPending(Change::Default),
+                [a] => match a.parse::<usize>() {
+                    Ok(n) if (1..=max).contains(&n) => Cmd::MaxPending(Change::Set(n)),
+                    _ => return Err(format!("maxpending must be between 1 and {max}")),
+                },
+                _ => return Err(format!("usage: {prefix} maxpending [N|default]")),
+            }
+        }
+        "version" => none(&args).map(|()| Cmd::Version)?,
+        v if setting_key(v) == Some("dry_run") && args.first().is_some_and(|a| a.eq_ignore_ascii_case("all")) => {
+            if room.is_some() {
+                return Err(format!("usage: {prefix} dryrun all [on|off|default]"));
+            }
+            match &args[1..] {
+                [] => Cmd::DryRunAll(Change::Show),
+                [a] if a.eq_ignore_ascii_case("default") => Cmd::DryRunAll(Change::Default),
+                [a] => Cmd::DryRunAll(Change::Set(parse_bool(a)?)),
+                _ => return Err(format!("usage: {prefix} dryrun all [on|off|default]")),
+            }
+        }
+        "preview" => {
+            let usage = || format!("usage: {prefix} preview [room] [message|groupmsg|passmsg|kickmsg|fullmsg|banmsg]");
+            match args.as_slice() {
+                [] => Cmd::Preview("notice_template".into()),
+                [w] => match setting_key(w).filter(|k| PREVIEWABLE.contains(k)) {
+                    Some(k) => Cmd::Preview(k.to_owned()),
+                    None => return Err(usage()),
+                },
+                _ => return Err(usage()),
+            }
+        }
+        "set" => match args.as_slice() {
+            [k, rest @ ..] if !rest.is_empty() => Cmd::Set(set_pairs(&key_of(k)?, &rest.join(" "))),
+            _ => return Err(format!("usage: {prefix} set [room] <setting> <value>, e.g. `{prefix} set timeout 15m`")),
+        },
+        "unset" => match args.as_slice() {
+            [k] => Cmd::Unset(key_of(k)?),
+            _ => return Err(format!("usage: {prefix} unset [room] <setting>")),
+        },
+        v => match setting_key(v) {
+            Some(k) if args.is_empty() => Cmd::Get(k.to_owned()),
+            Some(k) => Cmd::Set(set_pairs(k, &args.join(" "))),
+            None => return Err(format!("unknown command `{verb}`; `{prefix} help` lists the commands")),
+        },
+    };
+    Ok(Parsed { cmd, room })
+}
+
+macro_rules! key_names {
+    ($($f:ident),*) => { &[$(stringify!($f)),*] };
+}
+pub const KEYS: &[&str] = crate::config::policy_keys!(key_names);
+
+pub fn parse_bool(v: &str) -> Result<bool, String> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        _ => Err(format!("`{v}` is not on/off")),
+    }
+}
+
+fn number<T: std::str::FromStr>(v: &str) -> Result<T, String> {
+    v.parse().map_err(|_| format!("`{v}` is not a number"))
+}
+
+fn parse_duration(v: &str) -> Result<Duration, String> {
+    duration::parse(v).map_err(|e| e.to_string())
+}
+
+pub fn split_list(v: &str) -> Vec<String> {
+    v.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
+/// Set one key on a layer. The caller validates the merged policy afterwards.
+pub fn set(layer: &mut PolicyLayer, key: &str, value: &str) -> Result<(), String> {
+    let v = value.trim();
+    match key {
+        "enabled" => layer.enabled = Some(parse_bool(v)?),
+        "mode" => layer.mode = Some(Mode::parse(&v.to_ascii_lowercase()).ok_or("mode is any, count, phrase or code")?),
+        "timeout" => layer.timeout = Some(parse_duration(v)?),
+        "count" => layer.count = Some(number(v)?),
+        "phrase" => layer.phrase = Some(v.to_owned()),
+        "max_attempts" => layer.max_attempts = Some(number(v)?),
+        "notify" => layer.notify = Some(parse_bool(v)?),
+        "notice_template" => layer.notice_template = Some(v.to_owned()),
+        "group_notice_template" => layer.group_notice_template = Some(v.to_owned()),
+        "pass_template" => layer.pass_template = Some(v.to_owned()),
+        "overflow_reason" => layer.overflow_reason = Some(v.to_owned()),
+        "redact_replies" => layer.redact_replies = Some(parse_bool(v)?),
+        "redact_challenge" => layer.redact_challenge = Some(parse_bool(v)?),
+        "kick_reason" => layer.kick_reason = Some(v.to_owned()),
+        "ban_after" => layer.ban_after = Some(number(v)?),
+        "ban_window" => layer.ban_window = Some(parse_duration(v)?),
+        "ban_reason" => layer.ban_reason = Some(v.to_owned()),
+        "exempt_power_above" => layer.exempt_power_above = Some(number(v)?),
+        "remember_passed" => layer.remember_passed = Some(parse_bool(v)?),
+        "exempt_invited" => layer.exempt_invited = Some(parse_bool(v)?),
+        "allow_users" => {
+            layer.allow_users = Some(
+                split_list(v)
+                    .into_iter()
+                    .map(|u| OwnedUserId::try_from(u.as_str()).map_err(|_| format!("`{u}` is not a user ID")))
+                    .collect::<Result<_, _>>()?,
+            );
+        }
+        "allow_servers" => {
+            layer.allow_servers = Some(
+                split_list(v)
+                    .into_iter()
+                    .map(|s| OwnedServerName::try_from(s.as_str()).map_err(|_| format!("`{s}` is not a server name")))
+                    .collect::<Result<_, _>>()?,
+            );
+        }
+        "dry_run" => layer.dry_run = Some(parse_bool(v)?),
+        _ => return Err(format!("unknown key `{key}`; keys: {}", KEYS.join(", "))),
+    }
+    Ok(())
+}
+
+pub fn unset(layer: &mut PolicyLayer, key: &str) -> Result<(), String> {
+    macro_rules! clear {
+        ($($f:ident),*) => {
+            match key {
+                $( stringify!($f) => layer.$f = None, )*
+                _ => return Err(format!("unknown key `{key}`")),
+            }
+        };
+    }
+    crate::config::policy_keys!(clear);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn help_names_version_and_source() {
+        let h = help(".hallpass", &["main".into()]);
+        assert!(h.contains(concat!("matrix-hallpass ", env!("CARGO_PKG_VERSION"))));
+        assert!(h.contains(".hallpass timeout 15m") && h.contains("rooms: main"));
+        let src = h.rsplit("Source: ").next().unwrap();
+        assert!(src.starts_with("https://"), "help must end with the source URL, got {src:?}");
+    }
+
+    #[test]
+    fn prefix_must_be_a_word() {
+        assert!(parse(".hallpassx help", ".hallpass", &[]).is_none());
+        assert!(parse("hello", ".hallpass", &[]).is_none());
+        assert_eq!(parse(".hallpass", ".hallpass", &[]).unwrap().unwrap().cmd, Cmd::Help);
+    }
+
+    #[test]
+    fn room_and_user_args() {
+        let p = parse(".hallpass pass !r:x @u:x", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Pass("@u:x".try_into().unwrap()));
+        assert_eq!(p.room, Some(RoomRef::Id("!r:x".try_into().unwrap())));
+        let p = parse(".hallpass pending #room:x", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.room, Some(RoomRef::Alias("#room:x".try_into().unwrap())));
+        assert!(parse(".hallpass pass notauser", ".hallpass", &[]).unwrap().is_err());
+        assert!(parse(".hallpass pass @a:x @b:x", ".hallpass", &[]).unwrap().is_err());
+        assert!(parse(".hallpass status extra", ".hallpass", &[]).unwrap().is_err());
+        assert!(parse(".hallpass frobnicate", ".hallpass", &[]).unwrap().is_err());
+    }
+
+    #[test]
+    fn set_with_quotes() {
+        let p = parse(r#".hallpass set phrase "I agree \"to\" the rules""#, ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Set(vec![("phrase".into(), r#"I agree "to" the rules"#.into())]));
+        assert!(parse(r#".hallpass set phrase "open"#, ".hallpass", &[]).unwrap().is_err());
+        let p = parse(".hallpass set !r:x Timeout 5m", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Set(vec![("timeout".into(), "5m".into())]));
+    }
+
+    #[test]
+    fn setting_editor() {
+        let mut l = PolicyLayer::default();
+        set(&mut l, "timeout", "1h").unwrap();
+        set(&mut l, "mode", "CODE").unwrap();
+        set(&mut l, "notify", "off").unwrap();
+        set(&mut l, "allow_servers", "example.org example.net").unwrap();
+        assert_eq!(l.timeout, Some(Duration::from_secs(3600)));
+        assert_eq!(l.mode, Some(Mode::Code));
+        assert_eq!(l.notify, Some(false));
+        assert_eq!(l.allow_servers.as_ref().unwrap().len(), 2);
+        assert!(set(&mut l, "count", "-1").is_err());
+        assert!(set(&mut l, "nope", "1").is_err());
+        assert!(set(&mut l, "allow_users", "bad").is_err());
+
+        unset(&mut l, "timeout").unwrap();
+        assert_eq!(l.timeout, None);
+        assert!(unset(&mut l, "nope").is_err());
+        set(&mut l, "dry_run", "on").unwrap();
+        assert_eq!(l.dry_run, Some(true));
+        unset(&mut l, "dry_run").unwrap();
+        assert_eq!(l.dry_run, None);
+        for k in KEYS {
+            unset(&mut l, k).unwrap();
+        }
+        assert_eq!(l, PolicyLayer::default());
+    }
+
+    #[test]
+    fn parse_extended_commands() {
+        let p = parse(".hallpass stats", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Stats { all: false });
+        assert_eq!(p.room, None);
+
+        let p = parse(".hallpass stats all", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Stats { all: true });
+
+        let p = parse(".hallpass stats !r:x", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Stats { all: false });
+        assert_eq!(p.room, Some(RoomRef::Id("!r:x".try_into().unwrap())));
+
+        let p = parse(".hallpass ban @u:x", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Ban { user: "@u:x".try_into().unwrap() });
+        assert_eq!(p.room, None);
+
+        let p = parse(".hallpass ban !r:x @u:x", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Ban { user: "@u:x".try_into().unwrap() });
+        assert_eq!(p.room, Some(RoomRef::Id("!r:x".try_into().unwrap())));
+
+        let p = parse(".hallpass reset", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Reset);
+
+        let p = parse(".hallpass config", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Config { bot: false });
+        let p = parse(".hallpass config bot", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Config { bot: true });
+        assert_eq!(p.room, None);
+
+        let p = parse(".hallpass rooms", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::RoomList);
+
+        let p = parse(".hallpass unset !r:x phrase", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Unset("phrase".into()));
+        assert_eq!(p.room, Some(RoomRef::Id("!r:x".try_into().unwrap())));
+    }
+
+    #[test]
+    fn near_miss_spellings_are_usage_errors() {
+        for body in [
+            "room list",
+            "room add !r:x",
+            "room remove !r:x",
+            "kick_time 5m",
+            "defaults show",
+            "unset defaults timeout",
+            "reset defaults",
+            "about",
+            "defaults",
+            "bot",
+        ] {
+            let body = format!(".hallpass {body}");
+            assert!(parse(&body, ".hallpass", &[]).unwrap().is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn shortcuts_and_room_names() {
+        let rooms = vec!["main".to_owned()];
+        let one = |body: &str| parse(body, ".hallpass", &rooms).unwrap().unwrap();
+        let set = |pairs: &[(&str, &str)]| Cmd::Set(pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect());
+        assert_eq!(one(".hallpass timeout 15m").cmd, set(&[("timeout", "15m")]));
+        assert_eq!(one(".hallpass dryrun off").cmd, set(&[("dry_run", "off")]));
+        assert_eq!(one(".hallpass welcome on").cmd, set(&[("notify", "on")]));
+        assert_eq!(one(".hallpass kickmsg \"Bye now\"").cmd, set(&[("kick_reason", "Bye now")]));
+        assert_eq!(one(".hallpass mode count 3").cmd, set(&[("mode", "count"), ("count", "3")]));
+        assert_eq!(one(".hallpass set mode phrase I agree").cmd, set(&[("mode", "phrase"), ("phrase", "I agree")]));
+        assert_eq!(one(".hallpass mode code").cmd, set(&[("mode", "code")]));
+        assert_eq!(one(".hallpass timeout").cmd, Cmd::Get("timeout".into()));
+        assert_eq!(one(".hallpass set kickmsg Bye").cmd, set(&[("kick_reason", "Bye")]));
+        assert_eq!(one(".hallpass unset dryrun").cmd, Cmd::Unset("dry_run".into()));
+        let p = one(".hallpass timeout MAIN 15m");
+        assert_eq!((p.cmd, p.room), (set(&[("timeout", "15m")]), Some(RoomRef::Name("main".into()))));
+        let p = one(".hallpass pending main");
+        assert_eq!(p.room, Some(RoomRef::Name("main".into())));
+        // Without the name configured, `main` is an argument.
+        assert!(parse(".hallpass pending main", ".hallpass", &[]).unwrap().is_err());
+        assert!(parse(".hallpass set nope 1", ".hallpass", &[]).unwrap().unwrap_err().contains("unknown setting"));
+        assert!(is_reserved_word("timeout") && is_reserved_word("dryrun") && is_reserved_word("all"));
+        assert!(!is_reserved_word("main"));
+    }
+
+    #[test]
+    fn preview_takes_a_room_and_a_text() {
+        let rooms = vec!["main".to_owned()];
+        let one = |body: &str| parse(body, ".hallpass", &rooms).unwrap();
+        assert_eq!(one(".hallpass preview").unwrap().cmd, Cmd::Preview("notice_template".into()));
+        let p = one(".hallpass preview main kickmsg").unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::Preview("kick_reason".into()), Some(RoomRef::Name("main".into()))));
+        for (word, key) in [
+            ("message", "notice_template"),
+            ("groupmsg", "group_notice_template"),
+            ("fullmsg", "overflow_reason"),
+            ("BANMSG", "ban_reason"),
+            ("passmsg", "pass_template"),
+            ("kick_reason", "kick_reason"),
+        ] {
+            assert_eq!(one(&format!(".hallpass preview {word}")).unwrap().cmd, Cmd::Preview(key.into()), "{word}");
+        }
+        for bad in [".hallpass preview timeout", ".hallpass preview nope", ".hallpass preview message kickmsg"] {
+            assert!(one(bad).is_err(), "{bad}");
+        }
+        assert!(is_reserved_word("preview"));
+    }
+
+    #[test]
+    fn watch_and_unwatch_take_their_room_as_an_argument() {
+        let rooms = vec!["main".to_owned()];
+        let one = |body: &str| parse(body, ".hallpass", &rooms).unwrap();
+        let p = one(".hallpass watch #test:x Test").unwrap();
+        assert_eq!(
+            (p.cmd, p.room),
+            (Cmd::Watch { room: RoomRef::Alias("#test:x".try_into().unwrap()), name: Some("test".into()) }, None)
+        );
+        let p = one(".hallpass watch !r:x").unwrap();
+        assert_eq!(p.cmd, Cmd::Watch { room: RoomRef::Id("!r:x".try_into().unwrap()), name: None });
+        assert_eq!(one(".hallpass unwatch MAIN").unwrap().cmd, Cmd::Unwatch(RoomRef::Name("main".into())));
+        assert_eq!(one(".hallpass unwatch !r:x").unwrap().cmd, Cmd::Unwatch(RoomRef::Id("!r:x".try_into().unwrap())));
+        for bad in [
+            ".hallpass watch",
+            ".hallpass watch main",
+            ".hallpass watch !r:x timeout",
+            ".hallpass watch !r:x has-ünicode",
+            ".hallpass watch !r:x a b",
+            ".hallpass unwatch",
+            ".hallpass unwatch other",
+            ".hallpass unwatch !r:x extra",
+        ] {
+            assert!(one(bad).is_err(), "{bad}");
+        }
+        assert!(is_reserved_word("watch") && is_reserved_word("unwatch"));
+    }
+
+    #[test]
+    fn bot_setting_commands_parse() {
+        let rooms = vec!["main".to_owned(), "now".to_owned()];
+        let one = |body: &str| parse(&format!(".hallpass {body}"), ".hallpass", &rooms).unwrap();
+        let cmd = |body: &str| {
+            let p = one(body).unwrap();
+            assert_eq!(p.room, None, "{body}");
+            p.cmd
+        };
+        assert_eq!(cmd("summary"), Cmd::Summary(Change::Show));
+        assert_eq!(cmd("summary 9:05"), Cmd::Summary(Change::Set(Some("9:05".into()))));
+        assert_eq!(cmd("summary OFF"), Cmd::Summary(Change::Set(None)));
+        assert_eq!(cmd("summary default"), Cmd::Summary(Change::Default));
+        // `now` is the subcommand even where a room has that name.
+        assert_eq!(cmd("summary now"), Cmd::SummaryNow);
+        assert_eq!(cmd("maxpending"), Cmd::MaxPending(Change::Show));
+        assert_eq!(cmd("maxpending 1000000"), Cmd::MaxPending(Change::Set(1_000_000)));
+        assert_eq!(cmd("maxpending default"), Cmd::MaxPending(Change::Default));
+        assert_eq!(cmd("dryrun all"), Cmd::DryRunAll(Change::Show));
+        assert_eq!(cmd("dry_run ALL on"), Cmd::DryRunAll(Change::Set(true)));
+        assert_eq!(cmd("dryrun all off"), Cmd::DryRunAll(Change::Set(false)));
+        assert_eq!(cmd("dryrun all default"), Cmd::DryRunAll(Change::Default));
+        assert_eq!(cmd("version"), Cmd::Version);
+        let p = one("dryrun main off").unwrap();
+        assert_eq!(
+            (p.cmd, p.room),
+            (Cmd::Set(vec![("dry_run".into(), "off".into())]), Some(RoomRef::Name("main".into())))
+        );
+        assert_eq!(
+            cmd("rename main Lobby"),
+            Cmd::Rename { room: RoomRef::Name("main".into()), name: Some("lobby".into()) }
+        );
+        assert_eq!(cmd("rename !r:x off"), Cmd::Rename { room: RoomRef::Id("!r:x".try_into().unwrap()), name: None });
+        for bad in [
+            "summary 25:00",
+            "summary 9",
+            "summary 09:00 extra",
+            "maxpending 0",
+            "maxpending 1000001",
+            "maxpending -1",
+            "maxpending lots",
+            "dryrun all maybe",
+            "dryrun all on off",
+            "dryrun main all on",
+            "version extra",
+            "rename",
+            "rename main",
+            "rename other x",
+            "rename main timeout",
+            "rename main has-ünicode",
+            "rename main a b",
+        ] {
+            assert!(one(bad).is_err(), "{bad}");
+        }
+        for w in ["rename", "summary", "maxpending", "version", "off", "all"] {
+            assert!(is_reserved_word(w), "{w}");
+        }
+    }
+
+    #[test]
+    fn version_line_names_the_build() {
+        let v = version_line();
+        let rest = v.strip_prefix(concat!("matrix-hallpass ", env!("CARGO_PKG_VERSION"), " (")).unwrap();
+        let parts: Vec<&str> = rest.trim_end_matches(')').split(", ").collect();
+        assert_eq!(parts.len(), 3, "{v}");
+        assert!(parts.iter().all(|p| !p.is_empty()) && parts[2].starts_with("rustc "), "{v}");
+        assert!(help(".hallpass", &[]).contains(&format!("({}; AGPL", env!("HALLPASS_BUILD_REVISION"))));
+    }
+
+    #[test]
+    fn too_long() {
+        let body = format!(".hallpass set phrase {}", "a".repeat(MAX_COMMAND_LEN));
+        assert!(parse(&body, ".hallpass", &[]).unwrap().is_err());
+    }
+
+    #[test]
+    fn parse_bool_values() {
+        for v in ["on", "true", "yes", "1", "ON", "True", "  yes  "] {
+            assert_eq!(parse_bool(v), Ok(true));
+        }
+        for v in ["off", "false", "no", "0", "OFF", "False", "  no  "] {
+            assert_eq!(parse_bool(v), Ok(false));
+        }
+        assert!(parse_bool("").is_err());
+        assert!(parse_bool("maybe").is_err());
+        assert!(parse_bool("2").is_err());
+    }
+}

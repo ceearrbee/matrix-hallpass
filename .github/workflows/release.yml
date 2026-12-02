@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# On a v* tag: tests, then a Linux x86_64 binary (glibc >= 2.36), a container image on
+# GHCR, and a *draft* GitHub release with the binary, checksums, the licence notices
+# and a provenance attestation. Review the draft and publish it by hand.
+# A tag with a "-" (v0.2.0-rc.1) is a prerelease: Cargo.toml must carry the same
+# version and the release is marked prerelease. The image gets only its :<version> tag
+# here; latest.yml moves :latest when a final release is published.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag matches Cargo.toml
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != Cargo.toml $v"; exit 1; }
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      # Throwaway Synapse in podman and the release build, real E2EE included.
+      - run: ./tests/e2e.sh
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-bot-log
+          path: target/e2e/bot.log
+          retention-days: 7
+
+  binary:
+    needs: test
+    runs-on: ubuntu-24.04
+    # Debian bookworm, so the binary runs on glibc 2.36 and newer.
+    container: docker.io/library/rust:1.98.1-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730
+    env:
+      # The image is the pinned toolchain; skip rust-toolchain.toml's component installs.
+      RUSTUP_TOOLCHAIN: "1.98.1"
+      # Container jobs check out under /__w, not the host path in github.workspace.
+      RUSTFLAGS: "--remap-path-prefix=/__w=."
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tag matches Cargo.toml
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != Cargo.toml $v"; exit 1; }
+      - run: apt-get update && apt-get install -y --no-install-recommends cmake clang
+      # The checkout may lack .git (no git in the image); build.rs reads the revision here.
+      - run: HALLPASS_REVISION="$(printf %.12s "$GITHUB_SHA")" cargo build --release --locked
+      - run: cargo install --locked --features cli cargo-about@0.9.3
+      - run: cargo about generate --locked -c deploy/about.toml deploy/about.hbs -o THIRD-PARTY-LICENSES.txt
+      - name: Package
+        run: |
+          d="matrix-hallpass-${GITHUB_REF_NAME}-x86_64-linux-gnu"
+          mkdir -p "dist/$d"
+          cp target/release/matrix-hallpass LICENSE THIRD-PARTY-LICENSES.txt README.org CHANGELOG.org \
+             config.example.toml "dist/$d/"
+          cp -r deploy "dist/$d/deploy"
+          cp -r docs "dist/$d/docs"
+          tar -C dist -czf "dist/$d.tar.gz" "$d"
+          cp THIRD-PARTY-LICENSES.txt dist/
+          (cd dist && sha256sum "$d.tar.gz" THIRD-PARTY-LICENSES.txt > SHA256SUMS)
+      - name: Smoke test
+        run: |
+          out=$(target/release/matrix-hallpass --version)
+          test "$out" = "matrix-hallpass ${GITHUB_REF_NAME#v}" || { echo "--version says: $out"; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: |
+            dist/*.tar.gz
+            dist/THIRD-PARTY-LICENSES.txt
+            dist/SHA256SUMS
+
+  smoke:
+    # The packaged binary on the oldest supported glibc (bookworm, 2.36) and a newer one.
+    needs: binary
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        os:
+          - docker.io/library/debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+          - docker.io/library/ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
+    container: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Unpack, verify, run
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          d="matrix-hallpass-${GITHUB_REF_NAME}-x86_64-linux-gnu"
+          tar -xzf "$d.tar.gz"
+          for f in matrix-hallpass LICENSE THIRD-PARTY-LICENSES.txt README.org CHANGELOG.org config.example.toml \
+                   deploy/Containerfile deploy/matrix-hallpass.service deploy/matrix-hallpass.container \
+                   docs/install.org docs/configuration.org; do
+            test -e "$d/$f" || { echo "missing $f"; exit 1; }
+          done
+          out=$("$d/matrix-hallpass" --version)
+          test "$out" = "matrix-hallpass ${GITHUB_REF_NAME#v}" || { echo "--version says: $out"; exit 1; }
+          # The example config has no secrets next to it: exit 2, with the reason.
+          set +e
+          msg=$(CREDENTIALS_DIRECTORY=/nonexistent "$d/matrix-hallpass" --config "$d/config.example.toml" --check-config 2>&1)
+          rc=$?
+          set -e
+          echo "$msg"
+          test "$rc" = 2 && echo "$msg" | grep -q -E "password|store_passphrase"
+
+  image:
+    # After the smoke job, so a tag that does not match Cargo.toml pushes no image.
+    needs: smoke
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      ref: ${{ steps.push.outputs.ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          podman build -f deploy/Containerfile \
+            --build-arg VERSION="${GITHUB_REF_NAME#v}" --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg SOURCE="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t matrix-hallpass .
+      - name: Smoke test
+        run: |
+          out=$(podman run --rm matrix-hallpass --version)
+          test "$out" = "matrix-hallpass ${GITHUB_REF_NAME#v}" || { echo "--version says: $out"; exit 1; }
+      - name: Push
+        id: push
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          v="${GITHUB_REF_NAME#v}"
+          echo "$TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman push --digestfile digest matrix-hallpass "$repo:$v"
+          echo "ref=$repo:$v@$(cat digest)" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: [binary, smoke, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.image.outputs.ref }}
+        run: |
+          cat > notes.txt <<NOTES
+          See CHANGELOG.org for what changed and docs/install.org for installation.
+
+          Container image: \`$IMAGE\`
+
+          The binary needs Linux x86_64 with glibc 2.36 or newer. Verify it with
+          \`sha256sum -c SHA256SUMS\` or \`gh attestation verify <file> -R $GITHUB_REPOSITORY\`.
+          NOTES
+          pre=()
+          case "$GITHUB_REF_NAME" in *-*) pre=(--prerelease) ;; esac
+          # A draft: review it on GitHub, then publish it by hand.
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --draft "${pre[@]}" --notes-file notes.txt dist/*.tar.gz dist/THIRD-PARTY-LICENSES.txt dist/SHA256SUMS

@@ -1,0 +1,6 @@
+#+title: matrix-hallpass documentation
+
+- [[file:how-it-works.org][How it works]]: what the bot checks, who it skips, raids, and its known limits.
+- [[file:install.org][Install and run]]: the bot account, secrets, the setup wizard, systemd, Podman, exit codes.
+- [[file:commands.org][Commands]]: what to type in Matrix, and who may type it.
+- [[file:configuration.org][Configuration]]: every key in the config file, with its default and limits.

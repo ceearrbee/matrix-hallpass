@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "matrix-hallpass"
+version = "0.1.1-rc1"
+edition = "2024"
+rust-version = "1.96"
+license = "AGPL-3.0-or-later"
+description = "Matrix bot that removes joiners who do not pass a per-room challenge in time"
+repository = "https://github.com/ceearrbee/matrix-hallpass"
+homepage = "https://github.com/ceearrbee/matrix-hallpass"
+readme = "README.org"
+keywords = ["matrix", "bot", "moderation", "captcha", "spam"]
+categories = ["command-line-utilities"]
+# Released as binaries and a container image, not on crates.io.
+publish = false
+
+[dependencies]
+matrix-sdk = { version = "=0.19.1", default-features = false, features = ["e2e-encryption", "sqlite", "bundled-sqlite", "rustls-aws-lc-rs"] }
+tokio = { version = "1.48", default-features = false, features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.145", features = ["raw_value"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std", "display"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "json"] }
+anyhow = "1.0.100"
+thiserror = "2.0.17"
+getrandom = "0.3"
+zeroize = "1.8"
+url = "2.5"
+futures-util = { version = "0.3", default-features = false }
+rpassword = "7.4"
+unicode-normalization = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+too_many_lines = "allow"
+unwrap_used = "deny"
+struct_excessive_bools = "allow"
+single_match_else = "allow"
+needless_pass_by_value = "allow"
+duration_suboptimal_units = "allow"
