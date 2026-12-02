@@ -6,6 +6,8 @@ When someone joins a watched room, hallpass posts a notice asking for a message,
 
 Written in Rust on [[https://github.com/matrix-org/matrix-rust-sdk][matrix-rust-sdk]] 0.19.1. Website: [[https://ceearrbee.github.io/matrix-hallpass/][ceearrbee.github.io/matrix-hallpass]].
 
+**AI NOTICE** - this was made with the aid of AI, mostly because it was solving a serious ongoing problem in public rooms that were getting massive amounts of spam and getting something working was time sensitive to keep burn out at bay!
+
 * Limits
 The challenge is plain text. It does nothing against a person, or a bot that can read. hallpass has only been tested on Synapse, and the bot account needs password login; OIDC or MAS-only accounts don't work.
 
