@@ -122,6 +122,7 @@ fn join(user: &str, id: &str, prev: Option<Membership>) -> Ev {
         from_gap: false,
         pre_existing: false,
         state_bot_joined: false,
+        displayname: None,
     })
 }
 
@@ -142,6 +143,7 @@ fn leave_by(sender: &str, user: &str, id: &str) -> Ev {
         from_gap: false,
         pre_existing: false,
         state_bot_joined: false,
+        displayname: None,
     })
 }
 
@@ -1450,6 +1452,7 @@ async fn existing_members_not_challenged_when_bot_joins_room() {
         from_gap: false,
         pre_existing: true,
         state_bot_joined: false,
+        displayname: None,
     });
     t.feed(vec![ev]).await;
     assert!(t.pending("@existing:x").is_none());
@@ -1528,6 +1531,7 @@ async fn a_state_block_join_in_a_synced_room_is_tracked() {
         from_gap: true,
         pre_existing: false,
         state_bot_joined: true,
+        displayname: None,
     });
     t.feed(vec![Ev::Gap { room: room() }, newcomer_join]).await;
 
@@ -1551,6 +1555,7 @@ async fn backdated_gap_join_is_still_tracked() {
         from_gap: true,
         pre_existing: false,
         state_bot_joined: true,
+        displayname: None,
     });
     t.feed(vec![Ev::Gap { room: room() }, ev]).await;
     assert!(t.pending("@raider:x").is_some());
@@ -4684,4 +4689,543 @@ async fn reload_reports_overrides_that_mask_the_file() {
 /// Run an admin command in the control room; the log room may get lines too.
 async fn ask_any(t: &mut T, id: &str, body: &str) {
     t.feed(vec![text_in("!control:x", ADMIN, id, &format!(".hallpass {body}"))]).await;
+}
+
+fn set_nicks(reqs: &[Request]) -> Vec<(String, Option<String>)> {
+    reqs.iter()
+        .filter_map(|r| match r {
+            Request::SetNick { room, nick } => Some((room.to_string(), nick.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A command that changes `nick` sends one change; other settings and repeats send none; with
+/// no nick left (and none in the file) the profile name goes back.
+#[tokio::test]
+async fn nick_commands_send_the_member_change() {
+    let mut t = T::new("name = \"main\"");
+    ask_any(&mut t, "$n1", "nick main Hallpass").await;
+    let reqs = t.take();
+    assert_eq!(set_nicks(&reqs), [(ROOM.to_owned(), Some("Hallpass".to_owned()))]);
+    assert!(notices(&reqs).iter().any(|(_, b)| b == "nick = Hallpass * in main"), "{reqs:?}");
+    assert_eq!(ask(&mut t, "$n2", "nick main").await, "nick = Hallpass * in main");
+
+    ask_any(&mut t, "$n3", "nick main Hallpass").await;
+    ask_any(&mut t, "$n4", "timeout main 5m").await;
+    assert!(set_nicks(&t.take()).is_empty(), "same nick, other setting: nothing to send");
+
+    ask_any(&mut t, "$n5", "nick main Hall Pass").await;
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), Some("Hall Pass".to_owned()))]);
+    ask_any(&mut t, "$n6", "unset main nick").await;
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), None)], "no nick left: the profile name returns");
+    ask_any(&mut t, "$n7", "nick main Again").await;
+    t.take();
+    ask_any(&mut t, "$n8", "reset main").await;
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), None)]);
+}
+
+/// With a nick in the file, `unset` goes back to the file's nick, not the profile name.
+#[tokio::test]
+async fn unsetting_a_nick_returns_to_the_files_nick() {
+    let mut t = T::new("name = \"main\"\nnick = \"Filed\"");
+    ask_any(&mut t, "$n1", "nick main Other").await;
+    t.take();
+    ask_any(&mut t, "$n2", "unset main nick").await;
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), Some("Filed".to_owned()))]);
+}
+
+#[tokio::test]
+async fn a_nick_that_is_too_long_is_refused_and_nothing_is_sent() {
+    let mut t = T::new("name = \"main\"");
+    let long = "a".repeat(config::MAX_NICK_LEN + 1);
+    let r = ask(&mut t, "$n1", &format!("nick main {long}")).await;
+    assert!(r.contains("nick must be at most"), "{r}");
+    assert!(t.take().is_empty());
+}
+
+/// `check_room` sets the nick when the bot's name in the room differs, and only then; a room
+/// with no nick is never touched.
+#[tokio::test]
+async fn check_room_sets_a_differing_nick() {
+    let mut t = T::new("nick = \"Hallpass\"");
+    t.e.test.own_nicks.insert(room(), Some("hallpass-bot".to_owned()));
+    t.e.check_room(&room(), Vec::new()).await;
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), Some("Hallpass".to_owned()))]);
+
+    t.e.test.own_nicks.insert(room(), Some("Hallpass".to_owned()));
+    t.e.check_room(&room(), Vec::new()).await;
+    assert!(set_nicks(&t.take()).is_empty(), "already right");
+
+    t.e.test.own_nicks.insert(room(), None);
+    t.e.check_room(&room(), Vec::new()).await;
+    assert_eq!(set_nicks(&t.take()).len(), 1, "no display name in the room differs too");
+
+    let mut t = T::new("");
+    t.e.test.own_nicks.insert(room(), Some("whatever".to_owned()));
+    t.e.check_room(&room(), Vec::new()).await;
+    assert!(set_nicks(&t.take()).is_empty(), "no nick set: the room is left alone");
+}
+
+/// A reload that brings a nick sets it; a result is reported in the log room.
+#[tokio::test]
+async fn a_reload_applies_a_new_nick_and_the_result_is_logged() {
+    let mut t = T::new("name = \"main\"");
+    log_room(&mut t);
+    t.e.test.own_nicks.insert(room(), Some("old".to_owned()));
+    let mut c = config("name = \"main\"\nnick = \"New\"");
+    c.bot.log_room = Some("!log:x".try_into().unwrap());
+    t.e.reload_config(c).await.unwrap();
+    // (The first log line is "config reloaded".)
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), Some("New".to_owned()))]);
+
+    let done =
+        |nick: Option<&str>, result| ActionResult::NickSet { room: room(), nick: nick.map(str::to_owned), result };
+    t.e.on_result(done(Some("New"), Ok(Some("New".into()))));
+    t.e.on_result(done(None, Ok(Some("Profile".into()))));
+    t.e.on_result(done(None, Ok(None)));
+    t.e.on_result(done(Some("New"), Err("HTTP 403: Forbidden".into())));
+    t.e.audit.flush().await;
+    let lines = log_lines(&t.take()).join("\n");
+    assert_eq!(
+        lines.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "nick in !room:x: set to \"New\"",
+            "nick in !room:x: back to the profile name \"Profile\"",
+            "nick in !room:x: back to the profile name (the account has none)",
+            "[error] nick in !room:x: HTTP 403: Forbidden",
+        ]
+    );
+}
+
+fn nick_done(nick: Option<&str>, result: Result<Option<String>, String>) -> ActionResult {
+    ActionResult::NickSet { room: room(), nick: nick.map(str::to_owned), result }
+}
+
+fn nick_applied(t: &T) -> Option<String> {
+    t.e.store.meta(&nick_applied_key(&room())).unwrap()
+}
+
+/// A nick the bot set is undone when the file drops it on a reload; once the profile name is
+/// back, the record is gone and later reloads send nothing.
+#[tokio::test]
+async fn a_nick_dropped_from_the_file_is_undone_on_reload() {
+    let mut t = T::new("name = \"main\"\nnick = \"Filed\"");
+    t.e.test.own_nicks.insert(room(), Some("hallpass-bot".to_owned()));
+    t.e.on_result(nick_done(Some("Filed"), Ok(Some("Filed".into()))));
+    assert_eq!(nick_applied(&t).as_deref(), Some("Filed"));
+    t.take();
+
+    t.e.test.own_nicks.insert(room(), Some("Filed".to_owned()));
+    t.e.reload_config(config("name = \"main\"")).await.unwrap();
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), None)], "the profile name returns");
+
+    t.e.on_result(nick_done(None, Ok(Some("Profile".into()))));
+    assert_eq!(nick_applied(&t), None, "no name of ours left");
+    t.e.reload_config(config("name = \"main\"")).await.unwrap();
+    assert!(set_nicks(&t.take()).is_empty());
+}
+
+/// The same after a restart: the record is in SQLite, and `check_room` at start reads it.
+#[tokio::test]
+async fn a_nick_dropped_from_the_file_is_undone_after_a_restart() {
+    let dir = TempDir::new("nick-applied");
+    {
+        let mut t = T::on(&dir.db(), "nick = \"Filed\"");
+        t.e.on_result(nick_done(Some("Filed"), Ok(Some("Filed".into()))));
+    }
+    let mut t = T::on(&dir.db(), "");
+    t.e.test.own_nicks.insert(room(), Some("Filed".to_owned()));
+    t.e.check_room(&room(), Vec::new()).await;
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), None)]);
+}
+
+/// A failed change records nothing; a name someone else chose, or a room that never had a
+/// nick, is left alone.
+#[tokio::test]
+async fn a_dropped_nick_leaves_other_names_alone() {
+    let mut t = T::new("");
+    t.e.on_result(nick_done(Some("Filed"), Err("HTTP 403: Forbidden".into())));
+    assert_eq!(nick_applied(&t), None, "a failure records nothing");
+    t.e.test.own_nicks.insert(room(), Some("Filed".to_owned()));
+    t.e.check_room(&room(), Vec::new()).await;
+    assert!(set_nicks(&t.take()).is_empty(), "never set by the bot");
+
+    t.e.on_result(nick_done(Some("Filed"), Ok(Some("Filed".into()))));
+    t.e.test.own_nicks.insert(room(), Some("Chosen".to_owned()));
+    t.e.check_room(&room(), Vec::new()).await;
+    assert!(set_nicks(&t.take()).is_empty(), "someone chose another name");
+    t.e.test.own_nicks.insert(room(), None);
+    t.e.check_room(&room(), Vec::new()).await;
+    assert!(set_nicks(&t.take()).is_empty(), "no name in the room is not the bot's nick");
+}
+
+/// The bot's own member event in `ROOM` with display name `name`.
+fn bot_member(id: &str, name: Option<&str>) -> Ev {
+    Ev::Member(MemberEv {
+        room: ROOM.try_into().unwrap(),
+        sender: BOT.try_into().unwrap(),
+        user: BOT.try_into().unwrap(),
+        membership: Membership::Join,
+        prev: Some(Membership::Join),
+        prev_sender: None,
+        event_id: id.try_into().unwrap(),
+        ts: now_ms(),
+        from_gap: false,
+        pre_existing: false,
+        state_bot_joined: false,
+        displayname: name.map(str::to_owned),
+    })
+}
+
+/// A rename of the bot in a live batch is put back; the echo of the fix, a room with no
+/// `nick`, an unwatched room and the initial sync send nothing.
+#[tokio::test]
+async fn a_rename_of_the_bot_is_undone_live() {
+    let mut t = T::new("nick = \"Hallpass\"");
+    t.feed(vec![bot_member("$r1", Some("Other"))]).await;
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), Some("Hallpass".to_owned()))]);
+    t.feed(vec![bot_member("$r2", Some("Hallpass"))]).await;
+    assert!(set_nicks(&t.take()).is_empty(), "the echo carries the nick");
+
+    let mut t = T::new("nick = \"Hallpass\"");
+    t.feed(vec![bot_member("$r1", None)]).await;
+    assert_eq!(set_nicks(&t.take()).len(), 1, "an account with no name differs too");
+
+    let mut t = T::new("nick = \"Hallpass\"");
+    t.e.on_batch(synced(vec![bot_member("$r1", Some("Other"))], true, "tok")).await;
+    assert!(set_nicks(&t.take()).is_empty(), "the initial sync: check_room covers the start");
+
+    let mut t = T::new("");
+    t.feed(vec![bot_member("$r1", Some("Other"))]).await;
+    assert!(set_nicks(&t.take()).is_empty(), "no nick set");
+
+    let mut t = T::new("nick = \"Hallpass\"");
+    let Ev::Member(mut elsewhere) = bot_member("$r1", Some("Other")) else { unreachable!() };
+    elsewhere.room = "!other:x".try_into().unwrap();
+    t.feed(vec![Ev::Member(elsewhere)]).await;
+    assert!(set_nicks(&t.take()).is_empty(), "not a watched room");
+}
+
+/// Two renames within the cooldown cost one change and one warning; after it, a rename is
+/// put back again.
+#[tokio::test]
+async fn a_second_rename_within_the_cooldown_is_warned_not_fixed() {
+    let mut t = T::new("nick = \"Hallpass\"");
+    log_room(&mut t);
+    t.feed(vec![bot_member("$r1", Some("A"))]).await;
+    t.feed(vec![bot_member("$r2", Some("B"))]).await;
+    t.feed(vec![bot_member("$r3", Some("C"))]).await;
+    t.e.audit.flush().await;
+    let reqs = t.take();
+    assert_eq!(set_nicks(&reqs), [(ROOM.to_owned(), Some("Hallpass".to_owned()))], "one change");
+    let lines = log_lines(&reqs);
+    let warns: Vec<_> = lines.iter().filter(|l| l.contains("changed again within 60s")).collect();
+    assert_eq!(warns.len(), 1, "one warning per cooldown: {lines:?}");
+    assert!(warns[0].starts_with("[warn] nick in !room:x"), "{warns:?}");
+
+    let past = Instant::now().checked_sub(config::NICK_FIX_COOLDOWN + Duration::from_secs(1)).unwrap();
+    t.e.room_mut(&room()).nick_fixed_at = Some(past);
+    t.feed(vec![bot_member("$r4", Some("D"))]).await;
+    assert_eq!(set_nicks(&t.take()).len(), 1, "after the cooldown it is put back again");
+    t.feed(vec![bot_member("$r5", Some("E"))]).await;
+    t.e.audit.flush().await;
+    let lines = log_lines(&t.take());
+    assert_eq!(lines.iter().filter(|l| l.contains("changed again")).count(), 1, "a new cooldown warns again");
+}
+
+/// 50 is the default for kick and redact; `kick` and `redact` here move those thresholds.
+fn bot_levels(level: i64, kick: i64, redact: i64) -> RoomPowerLevels {
+    let content: matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsEventContent =
+        serde_json::from_value(serde_json::json!({ "users": { BOT: level }, "kick": kick, "redact": redact })).unwrap();
+    let rules = matrix_sdk::ruma::RoomVersionId::V11.rules().unwrap().authorization;
+    RoomPowerLevels::new(
+        matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsSource::Original(content),
+        &rules,
+        vec![],
+    )
+}
+
+/// Missing powers are reported when they change; when they are back, `[Powers OK]` follows
+/// once. A room that starts with full powers says nothing.
+#[tokio::test]
+async fn power_restored_is_reported_once() {
+    async fn step(t: &mut T, pl: RoomPowerLevels) -> Vec<String> {
+        t.e.test.room_power_levels.insert(room(), pl);
+        t.e.on_power_levels(&room()).await;
+        t.e.audit.flush().await;
+        log_lines(&t.take())
+    }
+    let mut t = T::new("");
+    log_room(&mut t);
+    assert!(step(&mut t, bot_levels(50, 50, 50)).await.is_empty(), "full powers at first sight: quiet");
+    assert_eq!(
+        step(&mut t, bot_levels(0, 50, 50)).await,
+        ["[error] missing power in !room:x: the bot cannot kick, redact; raise its power level"]
+    );
+    // Kick is back, redact is not: the remaining list is posted again.
+    assert_eq!(
+        step(&mut t, bot_levels(10, 10, 50)).await,
+        ["[error] missing power in !room:x: the bot cannot redact; raise its power level"]
+    );
+    assert_eq!(step(&mut t, bot_levels(50, 50, 50)).await, ["powers ok in !room:x: the bot can now redact"]);
+    // The same powers again, and a change that lacks nothing new: nothing.
+    assert!(step(&mut t, bot_levels(50, 50, 50)).await.is_empty());
+    assert!(step(&mut t, bot_levels(60, 50, 50)).await.is_empty());
+}
+
+#[test]
+fn the_join_requirement_names_the_action_and_the_consequence() {
+    let left = Duration::from_secs(1800);
+    let with = |f: fn(&mut Policy)| {
+        let mut p = Policy::default();
+        f(&mut p);
+        p
+    };
+    let line = |p: &Policy, dry| report::join_requirement(p, left, dry);
+    let any = Policy::default();
+    assert_eq!(line(&any, false), "must post any message within 30m or be kicked; notice posted");
+    assert_eq!(
+        line(&with(|p| p.mode = Mode::Count), false),
+        "must post 3 messages within 30m or be kicked; notice posted"
+    );
+    assert_eq!(
+        line(&with(|p| (p.mode, p.count) = (Mode::Count, 1)), false),
+        "must post 1 message within 30m or be kicked; notice posted"
+    );
+    assert_eq!(
+        line(&with(|p| p.mode = Mode::Phrase), false),
+        "must post the phrase within 30m or be kicked; notice posted"
+    );
+    assert_eq!(
+        line(&with(|p| p.mode = Mode::Code), false),
+        "must post their code within 30m or be kicked; notice posted"
+    );
+    assert_eq!(line(&with(|p| p.ban_after = 1), false), "must post any message within 30m or be banned; notice posted");
+    assert_eq!(
+        line(&with(|p| p.ban_after = 2), false),
+        "must post any message within 30m or be kicked; notice posted",
+        "only ban_after = 1 bans the first time"
+    );
+    assert_eq!(
+        line(&with(|p| p.notify = false), false),
+        "must post any message within 30m or be kicked; no notice (notify off)"
+    );
+    assert_eq!(line(&any, true), "must post any message within 30m or be kicked; dry run: no notice, no kick");
+}
+
+/// The join line in the log room, per mode; no second line, and none called "challenged".
+#[tokio::test]
+async fn the_join_line_says_what_the_joiner_must_do() {
+    for (extra, want) in [
+        ("", "must post any message within 1m or be kicked; notice posted"),
+        ("mode = \"count\"\ncount = 2", "must post 2 messages within 1m or be kicked; notice posted"),
+        ("mode = \"phrase\"\nphrase = \"open\"", "must post the phrase within 1m or be kicked; notice posted"),
+        ("mode = \"code\"\nban_after = 1", "must post their code within 1m or be banned; notice posted"),
+        ("notify = false", "must post any message within 1m or be kicked; no notice (notify off)"),
+    ] {
+        let mut t = T::new(extra);
+        log_room(&mut t);
+        t.feed(vec![join("@u:x", "$j", None)]).await;
+        t.after(0);
+        t.e.audit.flush().await;
+        assert_eq!(log_lines(&t.take()), [format!("watching @u:x in !room:x: {want}")], "{extra}");
+    }
+}
+
+/// Dry run: one line for the joiner, tagged as dry run, and later one `would kick`.
+#[tokio::test]
+async fn dry_run_logs_one_join_line_and_a_would_kick() {
+    let mut t = T::new("dry_run = true");
+    log_room(&mut t);
+    t.feed(vec![join("@u:x", "$j", None)]).await;
+    t.after(5_000);
+    t.e.audit.flush().await;
+    let reqs = t.take();
+    assert!(challenges(&reqs).is_empty());
+    assert_eq!(
+        log_lines(&reqs),
+        [
+            "watching (dry run) @u:x in !room:x: must post any message within 1m or be kicked; dry run: no notice, no kick"
+        ]
+    );
+    let html = reqs.iter().find_map(|r| match r {
+        Request::Notice { room, html, .. } if room.as_str() == "!log:x" => html.clone(),
+        _ => None,
+    });
+    assert!(html.unwrap().starts_with("<b>[Watching (dry run)]</b> <code>@u:x</code>"));
+
+    t.after(61_000);
+    t.e.audit.flush().await;
+    assert_eq!(log_lines(&t.take()), ["would kick @u:x in !room:x: timed out after 1m"]);
+}
+
+/// A moderator's kick or ban of someone not pending, in dry run, reads `would kick`.
+#[tokio::test]
+async fn dry_run_moderation_logs_would_kick_and_would_ban() {
+    let mut t = T::new("dry_run = true");
+    log_room(&mut t);
+    t.e.execute(&uid(ADMIN), Cmd::Kick(uid("@v:x")), Some(room()), &room()).await.unwrap();
+    t.e.execute(&uid(ADMIN), Cmd::Ban { user: uid("@v:x") }, Some(room()), &room()).await.unwrap();
+    t.e.audit.flush().await;
+    // Both lines go out in one notice.
+    assert_eq!(
+        log_lines(&t.take()).join("\n"),
+        "would kick @v:x in !room:x: by @admin:x\nwould ban @v:x in !room:x: by @admin:x"
+    );
+}
+
+fn apple_facts() -> RoomFacts {
+    RoomFacts {
+        name: Some("Apple".into()),
+        alias: Some("#apple:x".into()),
+        bot_state: Some("joined"),
+        members: Some(42),
+    }
+}
+
+/// `rooms` gives a header and one block per room: identity, link, connection, assigned
+/// settings (`*` = changed by command) and health.
+#[tokio::test]
+async fn rooms_shows_each_room_with_nick_and_pending_count() {
+    let mut t = T::new("name = \"main\"\nnick = \"Hallpass\"\nmode = \"count\"\nexempt_invited = false");
+    t.e.test.facts.insert(room(), apple_facts());
+    t.e.test.join_rules.insert(room(), JoinRule::Public);
+    t.feed(vec![join("@u:x", "$j", None), join("@v:x", "$k", None)]).await;
+    t.e.store.add_exempt(&room(), &uid("@w:x"), &uid(ADMIN), 1).unwrap();
+    t.e.store.record_stat(now_ms(), &room(), "passed").unwrap();
+    t.e.store.record_stat(now_ms(), &room(), "passed").unwrap();
+    t.e.store.record_stat(now_ms(), &room(), "kicked").unwrap();
+    t.e.store.record_stat(now_ms() - 8 * DAY_MS, &room(), "banned").unwrap();
+    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: false, send: true });
+    ask_any(&mut t, "$s1", "timeout main 5m").await;
+    t.take();
+
+    let r = ask(&mut t, "$r1", "rooms").await;
+    let lines: Vec<&str> = r.lines().collect();
+    assert_eq!(lines[0], "bot @bot:x, profile name unknown", "{r}");
+    assert_eq!(lines[1], "control room !control:x, log room none");
+    assert_eq!(lines[2], "dry run all off, max_pending_per_room 3, daily_summary off");
+    assert_eq!(lines[3], "1 of 100 rooms watched");
+    assert_eq!(lines[5], "Apple [main]");
+    let block = &lines[6..11];
+    assert_eq!(block[0], "  room     !room:x, #apple:x");
+    assert_eq!(block[1], "  link     https://matrix.to/#/#apple:x");
+    assert_eq!(block[2], "  bot      joined, 42 members, join rule public, config file");
+    assert_eq!(
+        block[3],
+        "  assigned enabled, dry run off, mode count 3, timeout 5m *, notify on, nick \"Hallpass\", ban_after 0, exemptions 1"
+    );
+    assert_eq!(block[4], "  health   powers missing redact, 2 pending, 7 days: 2 passed, 1 kicked, 0 banned");
+    assert_eq!(lines.last(), Some(&"* = changed by command"));
+}
+
+/// A room the bot is not in, with no name and no alias, still gets a block; the link falls
+/// back to the room ID.
+#[tokio::test]
+async fn rooms_shows_a_room_the_bot_is_not_in() {
+    let mut t = T::new("name = \"main\"\ndry_run = true");
+    t.e.test.facts.insert(room(), RoomFacts { bot_state: Some("not joined"), ..RoomFacts::default() });
+    t.e.test.tombstones.insert(room(), Some(new_room()));
+    let r = ask(&mut t, "$r1", "rooms main").await;
+    assert!(
+        r.starts_with("(no name) [main]\n  room     !room:x\n  link     https://matrix.to/#/!room:x?via=x\n"),
+        "{r}"
+    );
+    assert!(r.contains("  bot      not joined, config file, upgraded, replaced by !new:x\n"), "{r}");
+    assert!(r.contains("dry run on,"), "{r}");
+    assert!(r.contains("no nick,") && r.contains("powers unknown, 0 pending"), "{r}");
+    assert!(!r.contains("profile name"), "one room: no bot header");
+}
+
+#[tokio::test]
+async fn rooms_short_is_one_line_per_room() {
+    let mut t = T::new("name = \"main\"");
+    let r = ask(&mut t, "$r1", "rooms short").await;
+    assert_eq!(r, "!room:x [main]: enabled, mode any, config file");
+}
+
+/// A room name is a remote user's text: it stays on one line and is bounded.
+#[test]
+fn room_names_in_replies_are_flattened_and_bounded() {
+    assert_eq!(report::one_line("two\nlines\u{7}here", 80), "two lines here");
+    assert_eq!(report::one_line(&"a".repeat(200), 10), "aaaaaaaaaa...");
+    assert_eq!(report::one_line("  plain  ", 80), "plain");
+    let o = report::RoomOverview {
+        id: room(),
+        name: Some("evil\n  health   powers ok".into()),
+        command_name: None,
+        alias: None,
+        bot_state: None,
+        members: None,
+        join_rule: None,
+        from_command: true,
+        upgraded: None,
+        policy: Policy::default(),
+        changed: PolicyLayer::default(),
+        dry: false,
+        exemptions: None,
+        powers: "unknown".into(),
+        pending: 0,
+        week: None,
+    };
+    let block = report::format_room_block(&o);
+    assert_eq!(block.lines().next(), Some("evil   health   powers ok"));
+    assert_eq!(block.lines().count(), 6, "{block}");
+    assert!(
+        block.contains("added by watch") && block.contains("exemptions ?") && block.contains("7 days: unavailable")
+    );
+}
+
+/// Many rooms split across notices; no block is cut and nothing is lost.
+#[test]
+fn a_long_reply_is_split_between_blocks() {
+    let blocks: Vec<String> = (0..60).map(|i| format!("room {i}\n{}", "x".repeat(1000))).collect();
+    let reply = Reply::preformatted_blocks(&blocks, "\n\n");
+    let all: Vec<&Reply> = std::iter::once(&reply).chain(reply.more.iter()).collect();
+    assert!(all.len() > 1 && all.len() <= 6, "{}", all.len());
+    assert!(all.iter().all(|r| r.plain.len() <= MAX_REPLY_BYTES));
+    assert!(all.iter().all(|r| r.html.as_deref().is_some_and(|h| h.starts_with("<pre>"))));
+    let joined = all.iter().map(|r| r.plain.as_str()).collect::<Vec<_>>().join("\n\n");
+    assert_eq!(joined, blocks.join("\n\n"));
+    // One block over the limit goes out alone; nothing at all is an empty reply.
+    let big = Reply::preformatted_blocks(&["y".repeat(MAX_REPLY_BYTES + 5), "z".into()], "\n");
+    assert_eq!((big.plain.len(), big.more.len()), (MAX_REPLY_BYTES + 5, 1));
+    assert_eq!(Reply::preformatted_blocks(&[], "\n").plain, "");
+}
+
+/// `rooms` over many rooms posts more than one notice, in order, all to the asking room.
+#[tokio::test]
+async fn rooms_for_many_rooms_posts_several_notices() {
+    let mut t = T::new("name = \"main\"");
+    for i in 0..60 {
+        let id: OwnedRoomId = format!("!r{i}:x").try_into().unwrap();
+        let mut cfg = (*t.e.cfg).clone();
+        cfg.rooms.push(config::RoomConfig {
+            id: id.clone(),
+            name: Some(format!("room-{i}")),
+            policy: PolicyLayer::default(),
+            from_command: true,
+        });
+        t.e.cfg = Arc::new(cfg);
+        let conf = RoomConf { policy: t.e.cfg.policy_for(&id, None), overrides: None };
+        t.e.room_mut(&id).conf = Some(conf);
+        t.e.test.facts.insert(id, RoomFacts { name: Some("N".repeat(80)), ..apple_facts() });
+    }
+    t.feed(vec![text_in("!control:x", ADMIN, "$r1", ".hallpass rooms")]).await;
+    let n = notices(&t.take());
+    assert!(n.len() > 1 && n.iter().all(|(room, _)| room == "!control:x"), "{}", n.len());
+    assert!(n[0].1.starts_with("bot @bot:x"));
+    assert!(n.last().unwrap().1.ends_with("* = changed by command"));
+    assert_eq!(n.iter().map(|(_, b)| b.matches("\n  health").count()).sum::<usize>(), 61);
+}
+
+/// `status` names the nick the room is set to.
+#[tokio::test]
+async fn status_shows_the_nick() {
+    let mut t = T::new("name = \"main\"\nnick = \"Hallpass\"");
+    let r = ask(&mut t, "$st", "status main").await;
+    assert!(r.contains(", nick Hallpass, powers:"), "{r}");
+    let mut t = T::new("name = \"main\"");
+    assert!(!ask(&mut t, "$st", "status main").await.contains("nick"));
 }

@@ -522,6 +522,11 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// How many people are exempt in a room by command.
+    pub fn count_exempt(&self, room: &RoomId) -> Result<u64> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM exempt WHERE room_id = ?1", [room.as_str()], |r| r.get(0))?)
+    }
+
     pub fn record_kick(&self, room: &RoomId, user: &UserId, ts: i64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO kicks(room_id, user_id, ts) VALUES (?1, ?2, ?3)",

@@ -52,9 +52,7 @@ def main():
 
     write_creds(a.work, bot_pw)
     state = os.path.join(a.work, "state")
-    write_private(
-        os.path.join(a.work, "bot.toml"),
-        f"""
+    bot_toml = f"""
 [matrix]
 homeserver = "http://localhost:{a.port}"
 user_id = "{bot}"
@@ -96,8 +94,8 @@ id = "{r_ecode}"
 mode = "code"
 max_attempts = 2
 timeout = "60s"
-""",
-    )
+"""
+    write_private(os.path.join(a.work, "bot.toml"), bot_toml)
     def audit_has(text):
         return any(text in e.get("content", {}).get("body", "") for e in admin.timeline(control)
                    if e.get("sender") == bot)
@@ -244,6 +242,49 @@ timeout = "60s"
         ok = wait_for(lambda: any("kicked " + users["silent"].user in e.get("content", {}).get("body", "")
                                   for e in bot_notices(admin, control, bot)), 10)
         check("audit lines reach the log room", bool(ok))
+
+        # nick: the bot's display name in one room only, then back to its profile name.
+        profile = admin.req("GET", f"/_matrix/client/v3/profile/{admin.q(bot)}")[1].get("displayname")
+        shown = lambda room: admin.member_event(room, bot)["content"].get("displayname")
+        admin.send(control, f".hallpass nick {r_any} Gatekeeper")
+        ok = wait_for(lambda: shown(r_any) == "Gatekeeper", 15)
+        check("nick: set nick changes the bot's display name in that room only",
+              bool(ok) and shown(r_code) == profile, f"{shown(r_any)!r} / {shown(r_code)!r} / profile {profile!r}")
+        admin.send(control, f".hallpass unset {r_any} nick")
+        ok = wait_for(lambda: shown(r_any) == profile, 15)
+        check("nick: unset nick puts the profile name back", bool(ok), f"{shown(r_any)!r} / profile {profile!r}")
+
+        # A rename of the bot's profile (Synapse copies it into every room) is put back where a nick
+        # is set, and left in the rooms with none.
+        names = lambda room: [e["content"].get("displayname") for e in admin.timeline(room)
+                              if e["type"] == "m.room.member" and e.get("state_key") == bot]
+        set_profile = lambda n: bot_api.req("PUT", f"/_matrix/client/v3/profile/{bot_api.q(bot)}/displayname",
+                                            {"displayname": n})
+        admin.send(control, f".hallpass nick {r_any} Gatekeeper")
+        wait_for(lambda: shown(r_any) == "Gatekeeper", 15)
+        set_profile("Renamed")
+        ok = wait_for(lambda: names(r_any)[-2:] == ["Renamed", "Gatekeeper"], 15)
+        check("nick: a profile rename is undone at once in a room with a nick",
+              bool(ok) and shown(r_any) == "Gatekeeper" and shown(r_code) == "Renamed",
+              f"{names(r_any)[-3:]!r} / {shown(r_code)!r}")
+        admin.send(control, f".hallpass unset {r_any} nick")
+        ok = wait_for(lambda: shown(r_any) == "Renamed", 15)
+        set_profile(profile)
+        ok = ok and wait_for(lambda: shown(r_any) == profile and shown(r_code) == profile, 15)
+        check("nick: with no nick a profile rename stays, and the profile name comes back", bool(ok),
+              f"{shown(r_any)!r} / {shown(r_code)!r} / profile {profile!r}")
+
+        # A nick in the file is applied on a reload; removing it undoes the name the bot set.
+        file_nick = bot_toml.replace(f'id = "{r_any}"\n', f'id = "{r_any}"\nnick = "Filed"\n', 1)
+        write_private(os.path.join(a.work, "bot.toml"), file_nick)
+        proc.send_signal(signal.SIGHUP)
+        ok = wait_for(lambda: shown(r_any) == "Filed" and audit_has('set to "Filed"'), 15)
+        check("nick: a nick added to the file is applied on a reload", bool(ok), f"{shown(r_any)!r}")
+        time.sleep(2)  # the echo of the change reaches the bot's store
+        write_private(os.path.join(a.work, "bot.toml"), bot_toml)
+        proc.send_signal(signal.SIGHUP)
+        ok = wait_for(lambda: shown(r_any) == profile, 15)
+        check("nick: a nick removed from the file is undone on a reload", bool(ok), f"{shown(r_any)!r} / profile {profile!r}")
 
         # Watch a room from Matrix: the bot joins it and challenges joiners; unwatch stops that.
         admin.send(control, f".hallpass watch {r_watch} wroom")

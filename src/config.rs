@@ -25,6 +25,8 @@ pub const MAX_TEMPLATE_LEN: usize = 2000;
 /// one user stays far under the 64 KiB event limit (`welcome_chunk_len` fits the rest).
 pub const MAX_PASS_USER_USES: usize = 8;
 pub const MAX_REASON_LEN: usize = 500;
+/// The bot's display name in a room (`nick`).
+pub const MAX_NICK_LEN: usize = 64;
 pub const MAX_ALLOW_ENTRIES: usize = 1000;
 pub const MAX_BAN_WINDOW: Duration = Duration::from_secs(365 * 86_400);
 pub const MAX_PENDING_PER_ROOM: usize = 1_000_000;
@@ -40,6 +42,9 @@ pub const MAX_POWER: i64 = (1 << 53) - 1;
 // Fixed values, not config keys.
 /// After a restart, a deadline that passed while the bot was down gets this long.
 pub const RESTART_GRACE: Duration = Duration::from_secs(120);
+/// At most one live fix of the bot's name per room in this time, so a second client
+/// that keeps renaming the bot costs one event a minute.
+pub const NICK_FIX_COOLDOWN: Duration = Duration::from_secs(60);
 /// Joins older than this when first seen (the bot was offline) are not checked.
 pub const CATCHUP_MAX_AGE: Duration = Duration::from_secs(3600);
 /// Concurrent requests to the homeserver.
@@ -113,7 +118,8 @@ macro_rules! policy_keys {
             exempt_invited,
             allow_users,
             allow_servers,
-            dry_run
+            dry_run,
+            nick
         )
     };
 }
@@ -170,6 +176,8 @@ pub struct PolicyLayer {
     pub allow_servers: Option<Vec<OwnedServerName>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nick: Option<String>,
 }
 
 /// The resolved policy of one room.
@@ -201,6 +209,8 @@ pub struct Policy {
     pub allow_users: HashSet<OwnedUserId>,
     pub allow_servers: HashSet<OwnedServerName>,
     pub dry_run: bool,
+    /// The bot's display name in this room; `None` leaves the room's name alone.
+    pub nick: Option<String>,
 }
 
 impl Default for Policy {
@@ -229,6 +239,7 @@ impl Default for Policy {
             allow_users: HashSet::new(),
             allow_servers: HashSet::new(),
             dry_run: false,
+            nick: None,
         }
     }
 }
@@ -260,12 +271,13 @@ impl Policy {
         if let Some(p) = &l.phrase {
             self.phrase = Some(p.clone()).filter(|p| !p.trim().is_empty());
         }
-        // An empty text goes back to the built-in one (for `pass_template`: off).
+        // An empty text goes back to the built-in one (for `pass_template` and `nick`: off).
         for (dst, src) in [
             (&mut self.notice_template, &l.notice_template),
             (&mut self.group_notice_template, &l.group_notice_template),
             (&mut self.pass_template, &l.pass_template),
             (&mut self.overflow_reason, &l.overflow_reason),
+            (&mut self.nick, &l.nick),
         ] {
             if let Some(t) = src {
                 *dst = Some(t.clone()).filter(|t| !t.trim().is_empty());
@@ -319,6 +331,11 @@ impl Policy {
             || overflow_len > MAX_REASON_LEN
         {
             return Err(format!("reasons must be at most {MAX_REASON_LEN} bytes"));
+        }
+        if let Some(n) = &self.nick
+            && (n.len() > MAX_NICK_LEN || n.chars().any(char::is_control))
+        {
+            return Err(format!("nick must be at most {MAX_NICK_LEN} bytes, with no control characters"));
         }
         if self.ban_window > MAX_BAN_WINDOW {
             return Err(format!("ban_window must be at most {}", Human(MAX_BAN_WINDOW)));
@@ -909,6 +926,26 @@ admins = ["@admin:example.org"]
         assert!(with(MAX_PASS_USER_USES).validate().is_ok());
         let err = with(MAX_PASS_USER_USES + 1).validate().unwrap_err();
         assert!(err.contains("pass_template"), "{err}");
+    }
+
+    #[test]
+    fn nick_is_bounded_and_layered() {
+        let with = |n: &str| Policy { nick: Some(n.to_owned()), ..Policy::default() };
+        assert!(with(&"a".repeat(MAX_NICK_LEN)).validate().is_ok());
+        assert!(with(&"a".repeat(MAX_NICK_LEN + 1)).validate().unwrap_err().contains("nick"));
+        assert!(with("two\nlines").validate().is_err());
+        assert!(Policy::default().validate().is_ok(), "no nick is valid");
+
+        let text = format!("{BASE}\n[defaults]\nnick = \"Hallpass\"\n\n[[room]]\nid = \"!a:example.org\"\n");
+        let c: Config = toml::from_str(&text).unwrap();
+        c.validate().unwrap();
+        let id = &c.rooms[0].id;
+        assert_eq!(c.policy_for(id, None).nick.as_deref(), Some("Hallpass"));
+        let own = PolicyLayer { nick: Some("Lobby bot".into()), ..Default::default() };
+        assert_eq!(c.policy_for(id, Some(&own)).nick.as_deref(), Some("Lobby bot"));
+        // An empty value switches the nick off, like an empty template.
+        let off = PolicyLayer { nick: Some(" ".into()), ..Default::default() };
+        assert_eq!(c.policy_for(id, Some(&off)).nick, None);
     }
 
     #[test]

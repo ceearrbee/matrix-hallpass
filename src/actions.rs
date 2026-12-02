@@ -10,7 +10,7 @@ use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::room::Room;
 use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
 use matrix_sdk::ruma::events::Mentions;
-use matrix_sdk::ruma::events::room::member::MembershipState;
+use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEventContent};
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, UInt, UserId};
 use matrix_sdk::{Client, RoomState};
@@ -43,6 +43,17 @@ pub enum Failure {
     /// HTTP 429 that outlasted the SDK's own retries. `retry_after_ms` is the
     /// server's hint, if it gave one.
     RateLimited { retry_after_ms: Option<u64> },
+}
+
+/// What the SDK store knows of a room, for `rooms`. Local reads only.
+#[derive(Clone, Debug, Default)]
+pub struct RoomFacts {
+    /// The room's own name, set by its moderators.
+    pub name: Option<String>,
+    pub alias: Option<String>,
+    /// The bot's membership; `None` when the SDK does not know the room.
+    pub bot_state: Option<&'static str>,
+    pub members: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -85,6 +96,13 @@ pub enum ActionResult {
         ban: bool,
         reply_room: OwnedRoomId,
         result: Result<(), Failure>,
+    },
+    /// The bot's display name in a room was changed; `nick` is what was asked for. `Ok`
+    /// holds the name now in the room (`None`: the account has no display name).
+    NickSet {
+        room: OwnedRoomId,
+        nick: Option<String>,
+        result: Result<Option<String>, String>,
     },
 }
 
@@ -130,6 +148,7 @@ pub enum Request {
     Redact { room: OwnedRoomId, ids: Vec<OwnedEventId> },
     Invite { room: OwnedRoomId, accept: bool },
     Join { room: OwnedRoomId },
+    SetNick { room: OwnedRoomId, nick: Option<String> },
 }
 
 /// In tests, record the request and return instead of touching the network.
@@ -440,6 +459,41 @@ async fn run_remove<T: RemoveTarget>(
             ActionResult::RemoveFailed { join, failure }
         }
     }
+}
+
+/// The member event of the bot in `room_id` with the display name `nick` (`None`: the
+/// account's profile name). The room avatar is read from the local store and kept; the
+/// event repeats `join`, so the membership does not change.
+async fn change_nick(
+    client: &Client,
+    bot: &UserId,
+    room_id: &RoomId,
+    nick: Option<&str>,
+) -> Result<Option<String>, String> {
+    let room = client
+        .get_room(room_id)
+        .filter(|r| r.state() == RoomState::Joined)
+        .ok_or("the bot is not joined to the room")?;
+    let want = match nick {
+        Some(n) => Some(n.to_owned()),
+        None => tokio::time::timeout(OP_TIMEOUT, client.account().get_display_name())
+            .await
+            .map_err(|_| "reading the profile name timed out".to_owned())?
+            .map_err(|e| format!("could not read the profile name: {e}"))?
+            .filter(|n| !n.is_empty()),
+    };
+    let member = room
+        .get_member_no_sync(bot)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("the bot's member event is not in the local store yet")?;
+    let mut content = RoomMemberEventContent::new(MembershipState::Join);
+    content.displayname.clone_from(&want);
+    content.avatar_url = member.avatar_url().map(ToOwned::to_owned);
+    retry_bounded(|| async { room.send_state_event_for_key(bot, content.clone()).await })
+        .await
+        .map_err(|e| crate::text::truncate(&e.to_string(), 200).to_owned())?;
+    Ok(want)
 }
 
 impl Actions {
@@ -812,6 +866,47 @@ impl Actions {
             }
             None
         });
+    }
+
+    /// Set the bot's display name in a room; `None` restores the account's profile name.
+    /// One `m.room.member` event for the bot itself, which needs no power level.
+    pub fn set_nick(&self, room_id: OwnedRoomId, nick: Option<String>) {
+        record!(self, Request::SetNick { room: room_id, nick });
+        let Some(client) = self.client.clone() else { return };
+        let bot = self.bot.clone();
+        self.spawn(async move {
+            let result = change_nick(&client, &bot, &room_id, nick.as_deref()).await;
+            Some(ActionResult::NickSet { room: room_id, nick, result })
+        });
+    }
+
+    /// The bot's display name in a room from the local store. The outer `None`: not known.
+    pub async fn own_nick(&self, room_id: &RoomId) -> Option<Option<String>> {
+        let room = self.client.as_ref()?.get_room(room_id)?;
+        let member = room.get_member_no_sync(&self.bot).await.ok()??;
+        Some(member.display_name().map(str::to_owned))
+    }
+
+    /// The bot's profile name. The outer `None`: the lookup failed. One request; the caller
+    /// bounds the wait.
+    pub async fn profile_name(&self) -> Option<Option<String>> {
+        let name = self.client.as_ref()?.account().get_display_name().await.ok()?;
+        Some(name.filter(|n| !n.is_empty()))
+    }
+
+    pub fn room_facts(&self, room_id: &RoomId) -> RoomFacts {
+        let Some(r) = self.client.as_ref().and_then(|c| c.get_room(room_id)) else { return RoomFacts::default() };
+        let bot_state = match r.state() {
+            RoomState::Joined => "joined",
+            RoomState::Invited => "invited",
+            _ => "not joined",
+        };
+        RoomFacts {
+            name: r.name(),
+            alias: r.canonical_alias().map(|a| a.to_string()),
+            bot_state: Some(bot_state),
+            members: Some(r.joined_members_count()),
+        }
     }
 
     /// Wait until every request queued so far has finished. The semaphores are

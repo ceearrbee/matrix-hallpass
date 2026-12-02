@@ -506,7 +506,7 @@ def profile_gap(ctx):
     check("[profile] restart syncs", bool(bot.wait_synced()))
     time.sleep(12 + 2 * 60 + 15)
     check("[profile] the renamed member is still in the room", ctx.admin.membership(room, old.user) == "join")
-    check("[profile] and was not challenged", "challenged" not in "\n".join(
+    check("[profile] and was not challenged", "watching" not in "\n".join(
         line for line in bot.log().split("SIGTERM")[-1].splitlines() if old.user in line))
     bot.stop()
 
@@ -601,7 +601,7 @@ def setup_wizard(ctx):
         return subprocess.run([ctx.bin, "setup"], input="".join(a + "\n" for a in answers), capture_output=True,
                               text=True, env=dict(env, RUST_LOG="warn"), timeout=300)
 
-    r = wizard(ctx.base, bot, "not-the-password", pw, ctx.admin.user, "#setup-pub:localhost", priv, "", logr, "1", "n")
+    r = wizard(ctx.base, bot, "not-the-password", pw, ctx.admin.user, "#setup-pub:localhost", "", priv, "", "", logr, "1", "n", "n")
     check("[setup] first run exits 0", r.returncode == 0, (r.stdout + r.stderr)[-800:])
     check("[setup] a wrong password is asked again", "Login failed" in r.stdout)
     check("[setup] the wizard reports a cross-signed device", "This device is cross-signed." in r.stdout, r.stdout[-600:])
@@ -646,10 +646,10 @@ def setup_wizard(ctx):
           bool(wait_for(lambda: any("invite-only room" in e["content"].get("body", "") for e in notices(ctx.admin, logr, bot)), 20)))
     ctx.admin.send(pub, ".hallpass set timeout 10s")
     ctx.admin.send(logr, f".hallpass set {pub} timeout 10s")
-    check("[setup] a setting changed from Matrix", bool(wait_for(lambda: any("timeout set" in e["content"].get("body", "")
+    check("[setup] a setting changed from Matrix", bool(wait_for(lambda: any("timeout = 10s" in e["content"].get("body", "")
                                                                          for e in notices(ctx.admin, logr, bot)), 15)))
     check("[setup] a command about the watched room works there",
-          bool(wait_for(lambda: any("timeout set" in e["content"].get("body", "") for e in notices(ctx.admin, pub, bot)), 15)))
+          bool(wait_for(lambda: any("timeout = 10s" in e["content"].get("body", "") for e in notices(ctx.admin, pub, bot)), 15)))
     ctx.admin.send(pub, ".hallpass rooms")
     check("[setup] a global command in the watched room is refused",
           bool(wait_for(lambda: any("control room" in e["content"].get("body", "") for e in notices(ctx.admin, pub, bot)), 15)))

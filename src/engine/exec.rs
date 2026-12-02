@@ -2,11 +2,15 @@
 
 //! Command handling: authorisation, rate limits and every `.hallpass` command.
 
-use super::report::{format_policy_lines, format_stats_line};
+use super::report::{
+    RoomOverview, format_policy_lines, format_room_block, format_stats_line, join_rule_name, one_line,
+};
 #[allow(clippy::wildcard_imports)] // part of the engine; shares its imports and types
 use super::*;
 
 const MAX_BUCKETS: usize = 10_000;
+/// Room names and aliases that remote users control are cut to this many bytes in replies.
+const MAX_ROOM_TEXT: usize = 80;
 const SAVE_FAILED: &str = "could not save the setting";
 
 impl Engine {
@@ -170,6 +174,9 @@ impl Engine {
             Err(s) => Reply::plain(s),
         };
         self.notice(ev.room.clone(), reply.plain, reply.html);
+        for more in reply.more {
+            self.notice(ev.room.clone(), more.plain, more.html);
+        }
     }
 
     pub(super) async fn moderate_user(
@@ -222,9 +229,9 @@ impl Engine {
             Ok(Reply::plain(format!("{prefix}{verb} {}", key.1)))
         } else {
             let action = match (dry, ban) {
-                (true, true) => "dry-run ban",
+                (true, true) => "would ban",
                 (false, true) => "manual ban",
-                (true, false) => "dry-run kick",
+                (true, false) => "would kick",
                 (false, false) => "manual kick",
             };
             self.audit_record(Level::Info, action, Some(&key.0), Some(&key.1), &format!("by {actor}"));
@@ -268,7 +275,7 @@ impl Engine {
             Cmd::Enable => self.cmd_enable(actor, &self.need_room(target)?, true),
             Cmd::Disable => self.cmd_enable(actor, &self.need_room(target)?, false),
             Cmd::Stats { all } => self.cmd_stats(actor, all, target.as_deref()),
-            Cmd::RoomList => self.cmd_room_list(actor),
+            Cmd::RoomList { short } => self.cmd_room_list(actor, short, target.as_deref()).await,
             Cmd::Watch { room, name } => self.cmd_watch(actor, &room, name).await,
             Cmd::Unwatch(room) => self.cmd_unwatch(actor, &room),
             Cmd::Rename { room, name } => self.cmd_rename(actor, &room, name),
@@ -652,12 +659,23 @@ impl Engine {
         }
     }
 
+    /// Send the room's `nick` if a command changed it; with none left, the bot's name goes
+    /// back to its profile name. `before` is the nick from before the change.
+    fn send_nick_change(&mut self, room: &RoomId, before: Option<String>) {
+        let now = self.policy(room).nick;
+        if now != before {
+            self.send(Outgoing::SetNick { room: room.to_owned(), nick: now });
+        }
+    }
+
     fn cmd_set(&mut self, actor: &UserId, room: &RoomId, pairs: &[(String, String)]) -> Result<Reply, String> {
         let mut layer = self.stored_layer(room)?;
         for (key, value) in pairs {
             commands::set(&mut layer, key, value)?;
         }
+        let nick_before = self.policy(room).nick;
         self.apply_layer(room, layer)?;
+        self.send_nick_change(room, nick_before);
         self.check_join_rule(room);
         let mut shown = Vec::new();
         for (key, _) in pairs {
@@ -780,7 +798,9 @@ impl Engine {
     fn cmd_unset(&mut self, actor: &UserId, room: &RoomId, key: &str) -> Result<Reply, String> {
         let mut layer = self.stored_layer(room)?;
         commands::unset(&mut layer, key)?;
+        let nick_before = self.policy(room).nick;
         self.apply_layer(room, layer)?;
+        self.send_nick_change(room, nick_before);
         self.check_join_rule(room);
         self.audit_record(Level::Info, "setting reset", Some(room), Some(actor), key);
         Ok(Reply::plain(format!("{key} reset to the config file value")))
@@ -804,8 +824,10 @@ impl Engine {
 
     fn cmd_reset_room(&mut self, actor: &UserId, room: &RoomId) -> Result<Reply, String> {
         self.write_cmd(|s| s.remove_overrides(room))?;
+        let nick_before = self.policy(room).nick;
         let policy = self.cfg.policy_for(room, None);
         self.set_conf(room, RoomConf { policy, overrides: None });
+        self.send_nick_change(room, nick_before);
         self.audit_record(Level::Info, "room reset", Some(room), Some(actor), "");
         Ok(Reply::plain(format!("settings reset to defaults for {room}")))
     }
@@ -851,46 +873,140 @@ impl Engine {
         Ok(Reply::preformatted(lines.join("\n")))
     }
 
-    fn cmd_room_list(&self, actor: &UserId) -> Result<Reply, String> {
-        use std::fmt::Write;
+    /// `rooms`: the bot, then one block per watched room (`only` limits it to one room, and
+    /// then there is no bot header). `short`: one line per room.
+    async fn cmd_room_list(&mut self, actor: &UserId, short: bool, only: Option<&RoomId>) -> Result<Reply, String> {
         self.admin_only(actor, "list all watched rooms")?;
-        let rooms = self.watched_rooms();
-        let mut lines = Vec::new();
-        let mut html = format!("<b>Watched rooms ({}):</b><br>\n<ul>\n", rooms.len());
-        for r in &rooms {
-            let label = self.label(r).unwrap_or("");
-            let label_str = if label.is_empty() { String::new() } else { format!(" ({label})") };
-            let policy = self.policy(r);
-            let status = if policy.enabled { "enabled" } else { "disabled" };
-            let conf = self.cfg.room(r);
-            let source = if conf.is_some_and(|c| c.from_command) { "added by watch" } else { "config file" };
-            let name = conf.and_then(|c| c.name.as_deref()).map(|n| format!(" [{n}]")).unwrap_or_default();
-            lines.push(format!("{r}{name}{label_str}: {status}, mode {}, {source}", policy.mode.as_str()));
-            if label.is_empty() {
-                let _ = writeln!(
-                    html,
-                    "<li><code>{}</code>{}: <b>{}</b>, mode <code>{}</code>, {source}</li>",
-                    crate::audit::html_escape(r.as_str()),
-                    crate::audit::html_escape(&name),
-                    status,
-                    policy.mode.as_str()
-                );
-            } else {
-                let _ = writeln!(
-                    html,
-                    "<li><b>{}</b> (<code>{}</code>){}: <b>{}</b>, mode <code>{}</code>, {source}</li>",
-                    crate::audit::html_escape(label),
-                    crate::audit::html_escape(r.as_str()),
-                    crate::audit::html_escape(&name),
-                    status,
-                    policy.mode.as_str()
-                );
-            }
+        let rooms: Vec<OwnedRoomId> = match only {
+            Some(r) => vec![r.to_owned()],
+            None => self.watched_rooms().into_iter().cloned().collect(),
+        };
+        if rooms.is_empty() {
+            return Ok(Reply::preformatted("no rooms are watched".to_owned()));
         }
-        html.push_str("</ul>");
-        let plain = if lines.is_empty() { "no rooms are watched".into() } else { lines.join("\n") };
-        let final_html = if lines.is_empty() { "<i>no rooms are watched</i>".into() } else { html };
-        Ok(Reply::with_html(plain, final_html))
+        if short {
+            let lines: Vec<String> = rooms.iter().map(|r| self.room_line(r)).collect();
+            return Ok(Reply::preformatted_blocks(&lines, "\n"));
+        }
+        let mut blocks = Vec::new();
+        if only.is_none() {
+            blocks.push(self.rooms_header(rooms.len()).await);
+        }
+        let now = now_ms();
+        for room in &rooms {
+            blocks.push(self.room_block(room, now));
+        }
+        if only.is_none() {
+            blocks.push("* = changed by command".to_owned());
+        }
+        Ok(Reply::preformatted_blocks(&blocks, "\n\n"))
+    }
+
+    /// One line of `rooms short`.
+    fn room_line(&self, room: &RoomId) -> String {
+        let label = self.label(room).map(|l| format!(" ({})", one_line(l, MAX_ROOM_TEXT))).unwrap_or_default();
+        let policy = self.policy(room);
+        let status = if policy.enabled { "enabled" } else { "disabled" };
+        let conf = self.cfg.room(room);
+        let source = if conf.is_some_and(|c| c.from_command) { "added by watch" } else { "config file" };
+        let name = conf.and_then(|c| c.name.as_deref()).map(|n| format!(" [{n}]")).unwrap_or_default();
+        format!("{room}{name}{label}: {status}, mode {}, {source}", policy.mode.as_str())
+    }
+
+    /// The bot, its room count and its settings, for the top of `rooms`. One request (the
+    /// profile name), bounded by `ENGINE_OP_TIMEOUT`.
+    async fn rooms_header(&mut self, watched: usize) -> String {
+        self.ping_watchdog();
+        let profile = match tokio::time::timeout(ENGINE_OP_TIMEOUT, self.actions.profile_name()).await {
+            Ok(Some(Some(n))) => format!("profile name \"{}\"", one_line(&n, MAX_ROOM_TEXT)),
+            Ok(Some(None)) => "no profile name".to_owned(),
+            _ => "profile name unknown".to_owned(),
+        };
+        let (b, o) = (&self.cfg.bot, &self.bot_overrides);
+        let mark = |set: bool| if set { " *" } else { "" };
+        let none = |r: &Option<OwnedRoomId>| r.as_ref().map_or("none".to_owned(), ToString::to_string);
+        format!(
+            "bot {}, {profile}\n\
+             control room {}, log room {}\n\
+             dry run all {}{}, max_pending_per_room {}{}, daily_summary {}{}\n\
+             {watched} of {} rooms watched",
+            self.bot,
+            none(&b.control_room),
+            none(&b.log_room),
+            if b.dry_run { "on" } else { "off" },
+            if self.cli_dry_run { " (--dry-run)" } else { mark(o.dry_run.is_some()) },
+            b.max_pending_per_room,
+            mark(o.max_pending_per_room.is_some()),
+            b.daily_summary.as_deref().map_or("off".to_owned(), |t| format!("{t} UTC")),
+            mark(o.daily_summary.is_some()),
+            config::MAX_ROOMS,
+        )
+    }
+
+    /// What the SDK store knows of a room; no request.
+    fn room_facts(&self, room: &RoomId) -> RoomFacts {
+        #[cfg(test)]
+        if let Some(f) = self.test.facts.get(room) {
+            return f.clone();
+        }
+        self.actions.room_facts(room)
+    }
+
+    /// One room of `rooms`. Everything comes from memory, the SDK store and SQLite.
+    fn room_block(&mut self, room: &RoomId, now: i64) -> String {
+        let policy = self.policy(room);
+        let facts = self.room_facts(room);
+        let powers = match self.rooms.get(room).and_then(|r| r.powers) {
+            None => "unknown".to_owned(),
+            Some(p) => match p.missing(&policy) {
+                m if m.is_empty() => "ok".to_owned(),
+                m => format!("missing {}", m.join(", ")),
+            },
+        };
+        let upgraded =
+            (self.rooms.get(room).is_some_and(|r| r.upgraded) || self.is_tombstoned(room)).then(|| {
+                match self.replacement_of(room) {
+                    Some(new) => format!("upgraded, replaced by {new}"),
+                    None => "upgraded, no replacement named".to_owned(),
+                }
+            });
+        let week = match self.store.stats_since(room, now - 7 * DAY_MS) {
+            Ok(c) => {
+                let n = |kind: &str| c.get(kind).copied().unwrap_or(0);
+                Some((n("passed"), n("kicked"), n("banned")))
+            }
+            Err(e) => {
+                self.record_db_err(&e);
+                self.check_tx(&e);
+                None
+            }
+        };
+        let exemptions = match self.store.count_exempt(room) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                self.record_db_err(&e);
+                self.check_tx(&e);
+                None
+            }
+        };
+        format_room_block(&RoomOverview {
+            id: room.to_owned(),
+            name: facts.name,
+            command_name: self.cfg.room(room).and_then(|c| c.name.clone()),
+            alias: facts.alias,
+            bot_state: facts.bot_state,
+            members: facts.members,
+            join_rule: self.join_rule(room).as_ref().map(join_rule_name),
+            from_command: self.cfg.room(room).is_some_and(|c| c.from_command),
+            upgraded,
+            dry: self.cfg.dry(&policy),
+            policy,
+            changed: self.overrides_of(room),
+            exemptions,
+            powers,
+            pending: self.pending_count(Some(room)),
+            week,
+        })
     }
 
     fn admin_only(&self, actor: &UserId, what: &str) -> Result<(), String> {
@@ -932,8 +1048,9 @@ impl Engine {
         });
         let members = self.actions.joined_count(&room.to_owned()).map_or("?".into(), |n| n.to_string());
         let errors = self.db_errors;
+        let nick = policy.nick.as_deref().map_or(String::new(), |n| format!(", nick {n}"));
         format!(
-            "{room}: {}, mode {}, timeout {}, {pending} pending, {members} members, powers: {powers}{}",
+            "{room}: {}, mode {}, timeout {}, {pending} pending, {members} members{nick}, powers: {powers}{}",
             if policy.enabled { "enabled" } else { "DISABLED" },
             policy.mode.as_str(),
             Human(policy.timeout),
@@ -993,8 +1110,10 @@ impl Engine {
 
 /// Commands about one room, which default to the only watched room in the control room.
 fn takes_room(cmd: &Cmd) -> bool {
-    !matches!(cmd, Cmd::Help | Cmd::Version | Cmd::RoomList | Cmd::Stats { all: true } | Cmd::Config { bot: true })
-        && !is_global(cmd)
+    !matches!(
+        cmd,
+        Cmd::Help | Cmd::Version | Cmd::RoomList { .. } | Cmd::Stats { all: true } | Cmd::Config { bot: true }
+    ) && !is_global(cmd)
 }
 
 /// Commands about the bot or every room: refused from a watched room.
@@ -1002,7 +1121,7 @@ fn is_global(cmd: &Cmd) -> bool {
     matches!(
         cmd,
         Cmd::Stats { all: true }
-            | Cmd::RoomList
+            | Cmd::RoomList { .. }
             | Cmd::Watch { .. }
             | Cmd::Unwatch(_)
             | Cmd::Rename { .. }

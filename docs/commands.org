@@ -30,6 +30,7 @@ Each setting is also a command. Without a value it shows the current value.
 .hallpass message "{user}: welcome! Say something within {time}, or you will be removed."
 .hallpass kickmsg "Did not say hello in time"
 .hallpass passmsg "{user}: you're in, welcome!"   posted after someone answers; "" turns it off
+.hallpass nick lobby "Hallpass"          the bot's display name in that room
 .hallpass preview kickmsg                shows the text filled with sample values
 .hallpass timeout                        shows: timeout = 15m * in lobby
 .hallpass timeout lobby 15m              names a room
@@ -68,7 +69,9 @@ Short names for settings:
 | ~config [room]~ / ~config bot~      | a room's settings, ~*~ marks values changed by command; ~bot~: the bot settings and defaults       |
 | ~<setting> [room] [value]~          | set a setting, or show it without a value                                                          |
 | ~enable [room]~ / ~disable [room]~  | turn checks on or off for the room                                                                 |
-| ~rooms~                             | list watched rooms and where each comes from (config file or ~watch~)                              |
+| ~nick [room] [text]~                | set the bot's display name in the room (~nick~ setting); ~unset nick~ puts the profile name back; a rename is undone within a minute |
+| ~rooms~                             | the bot, then each watched room: names, link, connection, settings, powers, pending; see below     |
+| ~rooms <room>~ / ~rooms short~      | one room's block / one line per room                                                               |
 | ~preview [room] [text]~             | show ~message~, ~groupmsg~, ~passmsg~, ~kickmsg~, ~fullmsg~ or ~banmsg~ filled with sample values  |
 | ~watch <#alias or !id> [name]~      | watch a room; the bot joins it; saved in SQLite; at most 100 rooms in all                          |
 | ~unwatch <room>~                    | stop watching a room added with ~watch~; waiting people are let in; the bot stays in the room      |
@@ -78,6 +81,37 @@ Short names for settings:
 | ~maxpending [N / default]~          | show or set ~max_pending_per_room~                                                                 |
 | ~dryrun all [on / off / default]~   | show or set ~[bot] dry_run~ for every room; ~--dry-run~ still keeps it on                          |
 | ~version~                           | version, git revision, target and compiler of the build                                            |
+
+* The ~rooms~ overview
+~rooms~ starts with the bot: its ID and profile name, the control and log room, ~dry run all~, ~max_pending_per_room~, ~daily_summary~ and how many of 100 rooms are watched. Then each watched room has a block:
+#+begin_src text
+Apple [apple]
+  room     !abc:example.org, #apple:example.org
+  link     https://matrix.to/#/#apple:example.org
+  bot      joined, 42 members, join rule public, config file
+  assigned enabled, dry run off, mode count 3, timeout 5m *, notify on, nick "Hallpass", ban_after 0, exemptions 1
+  health   powers missing redact, 2 pending, 7 days: 12 passed, 4 kicked, 0 banned
+#+end_src
+- The title is the room's Matrix name and the ~[command name]~ from the file or ~rename~.
+- ~bot~ shows the bot's membership, the joined member count, the join rule and where the room comes from (~config file~ or ~added by watch~). An upgraded room says where it went.
+- ~assigned~ shows the settings in force. ~*~ marks a value changed by command. ~exemptions~ counts people exempted by command.
+- ~health~ shows ~powers ok~, ~powers missing kick, redact~ or ~powers unknown~ (before the first check), the pending count and the last 7 days of ~stats~.
+- Names, member counts and join rules come from the bot's local store, with no request per room. The profile name in the header is one request. Names from the room are cut to 80 bytes and put on one line.
+- A long answer goes out in several notices. ~status~ also shows the room's ~nick~.
+
+* Lines in the log room
+The log room gets one line per decision, in batches of at most 120 lines every 5 seconds.
+| tag                  | meaning                                                                                                    |
+|----------------------+------------------------------------------------------------------------------------------------------------|
+| ~[Watching]~         | someone joined. The line says what they must do, the time they have and what happens if they do not: ~must post any message within 30m or be kicked; notice posted~. ~or be banned~ shows with ~ban_after = 1~; ~no notice (notify off)~ shows when ~notify~ is off. |
+| ~[Watching (dry run)]~ | the same in dry run. No notice is posted and nobody is removed: ~dry run: no notice, no kick~.            |
+| ~[Would kick]~ / ~[Would ban]~ | dry run only: the removal that would have happened, with the reason                              |
+| ~[Passed]~, ~[Kicked]~, ~[Banned]~ | a joiner answered, or was removed                                                          |
+| ~[Error] missing power~ | the bot lacks a power it needs in a room (kick, ban, redact or send messages)                           |
+| ~[Powers OK]~        | a missing power is back: ~the bot can now kick, redact~. Nothing is posted when a room starts with all powers. |
+| ~[Nick]~             | the bot's display name in a room was set; ~[Error] nick~ says why it failed; ~[Warning] nick~: the name was changed again within a minute and not put back |
+
+The ~stats~ counts keep the word "challenged" for joiners who were put under a check.
 
 * Adding and removing rooms from Matrix
 - Rooms added with ~watch~ stay after restarts and reloads. Their settings come from ~[defaults]~ and ~set~.
@@ -89,7 +123,7 @@ Short names for settings:
 * Who may run commands
 - Anyone in ~admins~ may run every command, with no rate limit.
 - Anyone whose power level in a room is at least ~command_power_level~ (50 by default) may run commands for that room. In the control room, they still need that power level in the room they name.
-- These commands need ~admins~: ~config bot~, ~stats all~, ~rooms~, ~watch~, ~unwatch~, ~rename~, ~summary~, ~maxpending~, ~dryrun all~. Inside a watched room they are refused, and ~config~ shows that room.
+- These commands need ~admins~: ~config bot~, ~stats all~, ~rooms~ (all forms), ~watch~, ~unwatch~, ~rename~, ~summary~, ~maxpending~, ~dryrun all~. Inside a watched room they are refused, and ~config~ shows that room.
 - ~version~ answers anyone who may run commands.
 - The log room only receives records. It does not take commands, unless it is also the control room.
 - Anyone else gets no reply. One exception: a user with ~command_power_level~ in the control room gets ~help~.

@@ -3,6 +3,10 @@
 All notable changes. The format follows [[https://keepachangelog.com/en/1.1.0/][Keep a Changelog]], and versions follow [[https://semver.org/][Semantic Versioning]].
 
 * 0.1.1-rc1 (unreleased)
+- ~nick~ sets the bot's display name in a room (~nick lobby "Hallpass"~, or a ~[[room]]~ / ~[defaults]~ key). The bot sets it at start, on ~watch~ and on a reload when the name differs, and logs ~[Nick]~. ~unset nick~ puts the profile name back. A room without ~nick~ is left alone. A ~nick~ removed from the file puts the profile name back on the next reload or restart, if the name is still the one the bot set. A rename of the bot (a profile change, or another client logged in as the bot) is undone within a minute, at most once a minute per room; a second rename inside that minute gets ~[Warning] nick~. ~nick~ and ~short~ are now reserved words and cannot be room names.
+- The log room says ~[Powers OK]~ when a missing power is back, and posts a shorter ~[Error] missing power~ list when only some came back. It stays quiet for a room that starts with all powers.
+- Join lines in the log room are ~[Watching]~ (was ~[Challenged]~) and say what the joiner must do: ~must post any message within 30m or be kicked; notice posted~. In dry run there is one ~[Watching (dry run)]~ line and no ~dry-run challenge~ line. ~dry-run kick~ and ~dry-run ban~ are now ~[Would kick]~ and ~[Would ban]~. The ~stats~ counts and the database still call them "challenged".
+- ~rooms~ shows a block per watched room: names, matrix.to link, bot membership, member count, join rule, settings (~*~ = changed by command), nick, powers, pending and 7 days of ~stats~, under a header with the bot, the control and log room and the bot settings. ~rooms <room>~ shows one block and ~rooms short~ the old one line per room. Long answers are split across notices. ~status~ shows the room's ~nick~.
 - ~preview~ shows a message or reason filled in with sample values.
 - ~pass_template~ (~passmsg~) posts a message after someone answers. Raids are batched, up to 25 users per message.
 - ~[bot] daily_summary~ posts the last 24 hours of ~stats~ per room to the log room at a set UTC time.

@@ -31,7 +31,7 @@ cargo build --release --locked      # or: just build
      "https://matrix.example.org/_synapse/admin/v1/users/@hallpass:example.org/override_ratelimit"
    #+end_src
    Without this, kicks slow down in a raid. Synapse's default limit is 0.2 events per second after the first 10. Every kick, notice and redaction the bot sends shares it. The bot retries a rate-limited kick after the server's ~retry_after~. It gives up after an hour and reports that in the log room. Timings are in [[file:how-it-works.org::*Limitations][Limitations]].
-3. In every watched room, give the bot a power level that can kick, redact (for ~redact_challenge~ and ~redact_replies~) and ban (if ~ban_after~ is above 0). The log room reports any missing power.
+3. In every watched room, give the bot a power level that can kick, redact (for ~redact_challenge~ and ~redact_replies~) and ban (if ~ban_after~ is above 0). The log room reports any missing power, and again when it is back.
 4. Invite the bot to each room *from an account listed in ~bot.admins~*. It refuses invites from anyone else, and invites to rooms that are not in its config.
 
 * Secrets
@@ -151,4 +151,4 @@ If the account is locked, suspended or deactivated, a homeserver admin must rest
 * Logs
 Logs go to stderr, as ~pretty~ or ~json~ (see ~[logging]~ in [[file:configuration.org][configuration]]). ~RUST_LOG~ overrides the level and the built-in filter, which hides the SDK's noisy HTTP logs. Message text is never logged.
 
-The optional log room gets a record of joins, passes, kicks, bans, setting changes, missing power and decryption problems. It gets at most 120 lines every 5 seconds.
+The optional log room gets a record of joins, passes, kicks, bans, setting changes, missing and restored power, name changes and decryption problems. It gets at most 120 lines every 5 seconds.

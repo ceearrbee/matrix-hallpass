@@ -17,7 +17,7 @@ use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, UserPowerLev
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, UserId};
 use tokio::sync::{mpsc, watch};
 
-use crate::actions::{ActionResult, Actions, Failure, JoinRef, Notified};
+use crate::actions::{ActionResult, Actions, Failure, JoinRef, Notified, RoomFacts};
 use crate::audit::{Audit, Level, Line};
 use crate::commands::{self, Change, Cmd, Parsed, RoomRef};
 use crate::config::{self, BotOverrides, Config, Mode, Policy, PolicyLayer};
@@ -35,21 +35,42 @@ use crate::text;
 pub struct Reply {
     pub plain: String,
     pub html: Option<String>,
+    /// Posted after this one, in order: a long answer split under `MAX_REPLY_BYTES`.
+    pub more: Vec<Reply>,
 }
 
 impl Reply {
     pub fn plain(s: impl Into<String>) -> Self {
-        Reply { plain: s.into(), html: None }
+        Reply { plain: s.into(), html: None, more: Vec::new() }
     }
 
     pub fn with_html(plain: impl Into<String>, html: impl Into<String>) -> Self {
-        Reply { plain: plain.into(), html: Some(html.into()) }
+        Reply { plain: plain.into(), html: Some(html.into()), more: Vec::new() }
     }
 
     /// Plain text that the HTML form shows monospaced.
     pub fn preformatted(plain: String) -> Self {
         let html = format!("<pre>{}</pre>", crate::audit::html_escape(&plain));
         Reply::with_html(plain, html)
+    }
+
+    /// Monospaced blocks joined by `sep`, in as few notices as keep each under
+    /// `MAX_REPLY_BYTES`. A block is never cut; one over the limit goes out alone.
+    pub fn preformatted_blocks(blocks: &[String], sep: &str) -> Self {
+        let mut parts: Vec<String> = Vec::new();
+        for b in blocks {
+            match parts.last_mut() {
+                Some(last) if last.len() + sep.len() + b.len() <= MAX_REPLY_BYTES => {
+                    last.push_str(sep);
+                    last.push_str(b);
+                }
+                _ => parts.push(b.clone()),
+            }
+        }
+        let mut parts = parts.into_iter().map(Reply::preformatted);
+        let mut first = parts.next().unwrap_or_else(|| Reply::preformatted(String::new()));
+        first.more = parts.collect();
+        first
     }
 }
 
@@ -65,6 +86,9 @@ type Key = (OwnedRoomId, OwnedUserId);
 const DB_FAILED: &str = "database error; nothing was changed (see the service log)";
 /// Notices mention at most this many users each.
 const CHALLENGE_CHUNK: usize = 25;
+/// A command reply that has to be split goes out in notices of at most this many plain bytes
+/// (the HTML copy and the 64 KiB event limit leave room).
+const MAX_REPLY_BYTES: usize = 16 * 1024;
 /// Code mode: named notices posted per room per batch window. Other joiners wait
 /// for the next window, so a raid cannot turn the bot into a notice flood that
 /// republishes raider IDs. Other modes post one generic notice instead.
@@ -155,6 +179,11 @@ pub fn now_ms() -> i64 {
 /// but it does fix a request that hangs).
 fn watchdog_ok(since_batch: Duration, sync_failing: bool, attempt_age: Duration) -> bool {
     since_batch < SYNC_STALL || (sync_failing && attempt_age < SYNC_STALL)
+}
+
+/// Meta key holding the `nick` the bot last set in a room.
+fn nick_applied_key(room: &RoomId) -> String {
+    format!("nick_applied.{room}")
 }
 
 fn ms(d: Duration) -> i64 {
@@ -282,6 +311,7 @@ enum Outgoing {
     Redact { room: OwnedRoomId, ids: Vec<OwnedEventId>, reason: &'static str },
     Invite { room: OwnedRoomId, accept: bool },
     Join { room: OwnedRoomId, via: Vec<OwnedServerName> },
+    SetNick { room: OwnedRoomId, nick: Option<String> },
     Audit(Line),
 }
 
@@ -316,6 +346,27 @@ struct Powers {
     ban: bool,
     redact: bool,
     send: bool,
+}
+
+impl Powers {
+    /// What the bot lacks that `policy` needs: bans only with `ban_after`, redactions only
+    /// when a redaction setting is on, messages only with `notify`.
+    fn missing(self, policy: &Policy) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if !self.kick {
+            missing.push("kick");
+        }
+        if !self.ban && policy.ban_after > 0 {
+            missing.push("ban");
+        }
+        if !self.redact && (policy.redact_challenge || policy.redact_replies) {
+            missing.push("redact");
+        }
+        if !self.send && policy.notify {
+            missing.push("send messages");
+        }
+        missing
+    }
 }
 
 /// A watched room's policy, and the per-room overrides that `set` stored for it.
@@ -354,6 +405,8 @@ struct RoomState {
     /// Users who answered, waiting for the pass message.
     welcome: Option<ChallengeQueue>,
     powers: Option<Powers>,
+    /// What the last power report said the bot lacks, to tell when it is back.
+    missing: Vec<&'static str>,
     power_cache: Option<RoomPowerLevels>,
     /// The room's name for audit lines, once it has been looked up and found.
     label: Option<String>,
@@ -364,6 +417,10 @@ struct RoomState {
     joined: HashSet<OwnedUserId>,
     /// The room was upgraded: it is closed to posting, so joiners are not challenged.
     upgraded: bool,
+    /// When the bot's name here was last put back after a rename (`config::NICK_FIX_COOLDOWN`).
+    nick_fixed_at: Option<Instant>,
+    /// The rename inside this cooldown was reported already.
+    nick_warned: bool,
 }
 
 /// Rooms past this many keep state only for watched and admin rooms: the rest is cache.
@@ -451,6 +508,10 @@ struct TestHooks {
     batch_window: Option<Duration>,
     /// Room aliases `watch` resolves, in place of the homeserver.
     aliases: HashMap<matrix_sdk::ruma::OwnedRoomAliasId, OwnedRoomId>,
+    /// The bot's display name in each room the bot counts as joined (see `check_room`).
+    own_nicks: HashMap<OwnedRoomId, Option<String>>,
+    /// What the SDK store would say of a room (name, alias, membership, members).
+    facts: HashMap<OwnedRoomId, RoomFacts>,
 }
 
 /// The effective config: the file with the names `rename` stored for its rooms, the rooms
@@ -1681,6 +1742,7 @@ impl Engine {
             Outgoing::Redact { room, ids, reason } => self.actions.redact(room, ids, reason),
             Outgoing::Invite { room, accept } => self.actions.answer_invite(room, accept),
             Outgoing::Join { room, via } => self.actions.join(room, via),
+            Outgoing::SetNick { room, nick } => self.actions.set_nick(room, nick),
             Outgoing::Audit(line) => self.audit.post(line),
         }
     }
@@ -1758,13 +1820,86 @@ impl Engine {
         }
         let joined =
             self.actions.client().and_then(|c| c.get_room(room)).is_some_and(|r| r.state() == SdkRoomState::Joined);
+        #[cfg(test)]
+        let joined = joined || self.test.own_nicks.contains_key(room);
         if !joined {
             self.send(Outgoing::Join { room: room.to_owned(), via });
         } else if self.is_watched(room) {
             self.seed_joined_members(room).await;
             self.on_power_levels(room).await;
             self.check_join_rule(room);
+            self.check_nick(room).await;
         }
+    }
+
+    /// Send the room's `nick` when the bot's name there differs. With no `nick`, a name the
+    /// bot set earlier (meta `nick_applied.<room>`) goes back to the profile name, unless
+    /// someone changed it since. A name the SDK does not know yet is left for the next check.
+    async fn check_nick(&mut self, room: &RoomId) {
+        let Some(want) = self.policy(room).nick else {
+            let applied = self.db(self.store.meta(&nick_applied_key(room)));
+            let Some(applied) = applied else { return };
+            if self.own_nick(room).await.flatten().is_some_and(|have| have == applied) {
+                self.send(Outgoing::SetNick { room: room.to_owned(), nick: None });
+            }
+            return;
+        };
+        if self.own_nick(room).await.is_some_and(|have| have.as_deref() != Some(want.as_str())) {
+            self.send(Outgoing::SetNick { room: room.to_owned(), nick: Some(want) });
+        }
+    }
+
+    /// The bot's display name in a room from the SDK store; the outer `None`: not known.
+    async fn own_nick(&self, room: &RoomId) -> Option<Option<String>> {
+        #[cfg(test)]
+        if let Some(n) = self.test.own_nicks.get(room) {
+            return Some(n.clone());
+        }
+        tokio::time::timeout(ENGINE_OP_TIMEOUT, self.actions.own_nick(room)).await.ok().flatten()
+    }
+
+    /// A `nick` change reached the room (or failed). A success saves the name the bot set,
+    /// so a `nick` removed from the file later is undone; no name left deletes the record.
+    fn on_nick_set(&mut self, room: &RoomId, nick: Option<&str>, result: Result<Option<String>, String>) {
+        match result {
+            Ok(name) => {
+                let detail = match (nick, name) {
+                    (Some(n), _) => format!("set to \"{n}\""),
+                    (None, Some(p)) => format!("back to the profile name \"{p}\""),
+                    (None, None) => "back to the profile name (the account has none)".to_owned(),
+                };
+                let key = nick_applied_key(room);
+                match nick {
+                    Some(n) => self.write(|s| s.set_meta(&key, n)),
+                    None => self.write(|s| s.delete_meta(&key)),
+                }
+                self.audit_record(Level::Info, "nick", Some(room), None, &detail);
+            }
+            Err(why) => self.audit_record(Level::Error, "nick", Some(room), None, &why),
+        }
+    }
+
+    /// The bot's own member event in a watched room, from a live batch: a display name other
+    /// than the room's `nick` is put back, at most once per `NICK_FIX_COOLDOWN`.
+    fn on_own_member(&mut self, ev: &MemberEv) {
+        let Some(want) = self.policy(&ev.room).nick else { return };
+        if ev.displayname.as_deref() == Some(want.as_str()) {
+            return;
+        }
+        let st = self.room_mut(&ev.room);
+        if st.nick_fixed_at.is_some_and(|at| at.elapsed() < config::NICK_FIX_COOLDOWN) {
+            if !std::mem::replace(&mut st.nick_warned, true) {
+                let detail = format!(
+                    "the bot's name was changed again within {}s; it is not put back until the next change",
+                    config::NICK_FIX_COOLDOWN.as_secs()
+                );
+                self.audit_record(Level::Warn, "nick", Some(&ev.room), None, &detail);
+            }
+            return;
+        }
+        st.nick_fixed_at = Some(Instant::now());
+        st.nick_warned = false;
+        self.send(Outgoing::SetNick { room: ev.room.clone(), nick: Some(want) });
     }
 
     async fn on_member(&mut self, ev: MemberEv, initial: bool) {
@@ -1773,6 +1908,8 @@ impl Engine {
             // bot is really out of also arrives as `Ev::BotLeft`.
             if !initial && matches!(ev.membership, Membership::Leave | Membership::Ban) {
                 self.on_bot_left(&ev.room);
+            } else if !initial && ev.membership == Membership::Join && self.is_watched(&ev.room) {
+                self.on_own_member(&ev);
             }
             return;
         }
@@ -1987,17 +2124,11 @@ impl Engine {
         if notify {
             self.queue_challenge(&key);
         }
-        self.audit_record(
-            Level::Info,
-            "challenged",
-            Some(&ev.room),
-            Some(&ev.user),
-            &format!(
-                "mode {}, {}",
-                policy.mode.as_str(),
-                Human(Duration::from_secs(u64::try_from(deadline - now).unwrap_or(0).div_ceil(1000)))
-            ),
-        );
+        let dry = self.cfg.dry(policy);
+        let left = Duration::from_secs(u64::try_from(deadline - now).unwrap_or(0).div_ceil(1000));
+        let detail = report::join_requirement(policy, left, dry);
+        let action = if dry { "watching (dry run)" } else { "watching" };
+        self.audit_record(Level::Info, action, Some(&ev.room), Some(&ev.user), &detail);
     }
 
     fn alert_raid(&mut self, room: &RoomId, in_room: usize) {
@@ -2212,20 +2343,15 @@ impl Engine {
         };
         let policy = self.policy(room);
         if self.room_mut(room).powers.replace(now_powers) != Some(now_powers) {
-            let mut missing = Vec::new();
-            if !now_powers.kick {
-                missing.push("kick");
-            }
-            if !now_powers.ban && policy.ban_after > 0 {
-                missing.push("ban");
-            }
-            if !now_powers.redact && (policy.redact_challenge || policy.redact_replies) {
-                missing.push("redact");
-            }
-            if !now_powers.send && policy.notify {
-                missing.push("send messages");
-            }
-            if !missing.is_empty() {
+            let missing = now_powers.missing(&policy);
+            let before = std::mem::replace(&mut self.room_mut(room).missing, missing.clone());
+            if missing.is_empty() {
+                // Nothing to say at first sight of a room, or when nothing was missing.
+                if !before.is_empty() {
+                    let detail = format!("the bot can now {}", before.join(", "));
+                    self.audit_record(Level::Info, "powers ok", Some(room), None, &detail);
+                }
+            } else if missing != before {
                 self.audit_record(
                     Level::Error,
                     "missing power",
@@ -2593,7 +2719,7 @@ impl Engine {
         let escalate = !e.p.extra.overflow && policy::should_ban(prior, policy.ban_after);
         let ban = !e.p.extra.cannot_ban && (e.p.extra.force_ban || escalate);
         if self.cfg.dry(&policy) {
-            let action = if ban { "dry-run ban" } else { "dry-run kick" };
+            let action = if ban { "would ban" } else { "would kick" };
             let detail = e.p.extra.fail_reason.clone().unwrap_or_default();
             self.audit_record(Level::Info, action, Some(&key.0), Some(&key.1), &detail);
             self.remove(key);
@@ -2762,6 +2888,7 @@ impl Engine {
             ActionResult::Moderated { room, user, ban, reply_room, result } => {
                 self.on_moderated(&room, &user, ban, &reply_room, result);
             }
+            ActionResult::NickSet { room, nick, result } => self.on_nick_set(&room, nick.as_deref(), result),
         }
     }
 
@@ -3080,10 +3207,8 @@ impl Engine {
             let users = q.into_users();
             let policy = self.policy(&room);
             self.extend_deferred(&room, &deferred, ms(waited), ms(policy.timeout), now);
+            // Dry run: the join line already said that no notice goes out.
             if self.cfg.dry(&policy) {
-                for u in &users {
-                    self.audit_record(Level::Info, "dry-run challenge", Some(&room), Some(u), "");
-                }
                 continue;
             }
             let (sends, later) = self.plan_notices(&room, &users, &policy, now, batch_window_ms);

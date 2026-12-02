@@ -58,7 +58,10 @@ pub enum Cmd {
     Config {
         bot: bool,
     },
-    RoomList,
+    /// `rooms [room] [short]`: one block per watched room, or one line with `short`.
+    RoomList {
+        short: bool,
+    },
     Enable,
     Disable,
     /// Watch a room (an ID or alias), with an optional short name.
@@ -148,6 +151,7 @@ Room settings (dry run, check type, timeout, messages):
   {p} welcome on|off              post the join message
   {p} message \"{{user}}: hi! say something within {{time}}\"
                                   join message; also {{code}} {{phrase}} {{count}}
+  {p} nick \"Name\"                 the bot's display name in the room (unset nick: profile name)
   {p} kickmsg \"Text\"              kick reason shown to the user
   {p} banmsg \"Text\"               ban reason
   {p} fullmsg \"Text\"              kick reason while the room is full (raid)
@@ -167,7 +171,8 @@ People:
   {p} forget @user:server         check them again on their next join
 
 Overview:
-  {p} status / stats [all] / rooms / config bot
+  {p} status / stats [all] / config bot
+  {p} rooms [room|short]          each watched room: name, link, settings, powers, pending
   {p} preview [message|groupmsg|passmsg|kickmsg|fullmsg|banmsg]   a text as it would be posted
 
 Rooms (bot admins):
@@ -225,6 +230,7 @@ const VERBS: &[&str] = &[
     "reset",
     "config",
     "rooms",
+    "short",
     "set",
     "unset",
     "all",
@@ -375,7 +381,11 @@ fn parse_rest(rest: &str, prefix: &str, rooms: &[String]) -> Result<Parsed, Stri
             [a] if a.eq_ignore_ascii_case("bot") => Cmd::Config { bot: true },
             _ => return Err(format!("usage: {prefix} config [room|bot]")),
         },
-        "rooms" => none(&args).map(|()| Cmd::RoomList)?,
+        "rooms" => match args.as_slice() {
+            [] => Cmd::RoomList { short: false },
+            [a] if a.eq_ignore_ascii_case("short") => Cmd::RoomList { short: true },
+            _ => return Err(format!("usage: {prefix} rooms [room|short]")),
+        },
         "watch" => {
             let usage = || format!("usage: {prefix} watch <#room:server|!id:server> [name]");
             let (r, name) = match args.as_slice() {
@@ -521,6 +531,7 @@ pub fn set(layer: &mut PolicyLayer, key: &str, value: &str) -> Result<(), String
         "redact_replies" => layer.redact_replies = Some(parse_bool(v)?),
         "redact_challenge" => layer.redact_challenge = Some(parse_bool(v)?),
         "kick_reason" => layer.kick_reason = Some(v.to_owned()),
+        "nick" => layer.nick = Some(v.to_owned()),
         "ban_after" => layer.ban_after = Some(number(v)?),
         "ban_window" => layer.ban_window = Some(parse_duration(v)?),
         "ban_reason" => layer.ban_reason = Some(v.to_owned()),
@@ -634,6 +645,26 @@ mod tests {
     }
 
     #[test]
+    fn nick_is_a_setting_with_a_room_and_a_multi_word_value() {
+        let rooms = ["apple".to_owned()];
+        let one = |body: &str| parse(body, ".hallpass", &rooms).unwrap().unwrap();
+        let set = |v: &str| Cmd::Set(vec![("nick".into(), v.into())]);
+        assert_eq!(one(".hallpass nick Hallpass").cmd, set("Hallpass"));
+        let p = one(".hallpass nick Apple Hall Pass");
+        assert_eq!((p.cmd, p.room), (set("Hall Pass"), Some(RoomRef::Name("apple".into()))));
+        assert_eq!(one(".hallpass nick \"Bot 2\"").cmd, set("Bot 2"));
+        let p = one(".hallpass nick apple");
+        assert_eq!((p.cmd, p.room), (Cmd::Get("nick".into()), Some(RoomRef::Name("apple".into()))));
+        assert_eq!(one(".hallpass set nick Bot").cmd, set("Bot"));
+        assert_eq!(one(".hallpass unset nick").cmd, Cmd::Unset("nick".into()));
+        assert!(KEYS.contains(&"nick") && is_reserved_word("nick"));
+
+        let mut l = PolicyLayer::default();
+        super::set(&mut l, "nick", " Bot ").unwrap();
+        assert_eq!(l.nick.as_deref(), Some("Bot"));
+    }
+
+    #[test]
     fn parse_extended_commands() {
         let p = parse(".hallpass stats", ".hallpass", &[]).unwrap().unwrap();
         assert_eq!(p.cmd, Cmd::Stats { all: false });
@@ -664,7 +695,13 @@ mod tests {
         assert_eq!(p.room, None);
 
         let p = parse(".hallpass rooms", ".hallpass", &[]).unwrap().unwrap();
-        assert_eq!(p.cmd, Cmd::RoomList);
+        assert_eq!(p.cmd, Cmd::RoomList { short: false });
+        let p = parse(".hallpass rooms short", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::RoomList { short: true }, None));
+        let p = parse(".hallpass rooms apple", ".hallpass", &["apple".into()]).unwrap().unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::RoomList { short: false }, Some(RoomRef::Name("apple".into()))));
+        assert!(parse(".hallpass rooms a b", ".hallpass", &[]).unwrap().is_err());
+        assert!(is_reserved_word("short"), "a room cannot be named short");
 
         let p = parse(".hallpass unset !r:x phrase", ".hallpass", &[]).unwrap().unwrap();
         assert_eq!(p.cmd, Cmd::Unset("phrase".into()));

@@ -49,6 +49,7 @@ pub(super) fn format_policy_lines(header: &str, p: &Policy, o: &PolicyLayer) -> 
         format!("allow_users = {}{}", list(&mut users), mark(o.allow_users.is_some())),
         format!("allow_servers = {}{}", list(&mut servers), mark(o.allow_servers.is_some())),
         format!("dry_run = {}{}", p.dry_run, mark(o.dry_run.is_some())),
+        format!("nick = {}{}", p.nick.as_deref().unwrap_or("(not set)"), mark(o.nick.is_some())),
     ];
     format!("{header}\n{}", lines.join("\n"))
 }
@@ -65,4 +66,143 @@ pub(super) fn format_stats_line(who: &str, pending: usize, counts: &HashMap<Stri
         n("kicked"),
         n("banned"),
     )
+}
+
+/// What a joiner must do, for the join line in the log room: `must post any message within
+/// 30m or be kicked; notice posted`. `left` is the time to the deadline.
+pub(super) fn join_requirement(p: &Policy, left: Duration, dry: bool) -> String {
+    let what = match p.mode {
+        Mode::Any => "any message".to_owned(),
+        Mode::Count if p.count == 1 => "1 message".to_owned(),
+        Mode::Count => format!("{} messages", p.count),
+        Mode::Phrase => "the phrase".to_owned(),
+        Mode::Code => "their code".to_owned(),
+    };
+    let fate = if p.ban_after == 1 { "banned" } else { "kicked" };
+    let tail = if dry {
+        "dry run: no notice, no kick"
+    } else if p.notify {
+        "notice posted"
+    } else {
+        "no notice (notify off)"
+    };
+    format!("must post {what} within {} or be {fate}; {tail}", Human(left))
+}
+
+/// A text a room's moderators control, on one line and at most `max` bytes.
+pub(super) fn one_line(s: &str, max: usize) -> String {
+    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat = flat.trim();
+    let cut = text::truncate(flat, max);
+    if cut.len() < flat.len() { format!("{cut}...") } else { cut.to_owned() }
+}
+
+pub(super) fn join_rule_name(rule: &JoinRule) -> &'static str {
+    match rule {
+        JoinRule::Public => "public",
+        JoinRule::Invite => "invite",
+        JoinRule::Knock => "knock",
+        JoinRule::Restricted(_) => "restricted",
+        JoinRule::KnockRestricted(_) => "knock restricted",
+        _ => "other",
+    }
+}
+
+/// What `rooms` shows of one watched room.
+pub(super) struct RoomOverview {
+    pub id: OwnedRoomId,
+    /// The room's own name; `None` when it has none or the SDK does not know it.
+    pub name: Option<String>,
+    pub command_name: Option<String>,
+    pub alias: Option<String>,
+    pub bot_state: Option<&'static str>,
+    pub members: Option<u64>,
+    pub join_rule: Option<&'static str>,
+    pub from_command: bool,
+    /// Set once the room was upgraded: where it went, as text.
+    pub upgraded: Option<String>,
+    pub policy: Policy,
+    /// Settings a command changed (shown with `*`).
+    pub changed: PolicyLayer,
+    /// Dry run in effect, from the room or from `dryrun all`.
+    pub dry: bool,
+    pub exemptions: Option<u64>,
+    pub powers: String,
+    pub pending: usize,
+    /// Passed, kicked and banned in the last 7 days.
+    pub week: Option<(u64, u64, u64)>,
+}
+
+/// A matrix.to link: the alias, else the room ID with its server as `via`.
+fn matrix_to(id: &RoomId, alias: Option<&str>) -> String {
+    match (alias, id.server_name()) {
+        (Some(a), _) => format!("https://matrix.to/#/{a}"),
+        (None, Some(server)) => format!("https://matrix.to/#/{id}?via={server}"),
+        (None, None) => format!("https://matrix.to/#/{id}"),
+    }
+}
+
+/// One room of `rooms`: identity, connection, assigned settings (`*` = changed by command)
+/// and health, in five lines.
+pub(super) fn format_room_block(r: &RoomOverview) -> String {
+    const MAX_NAME: usize = 80;
+    let p = &r.policy;
+    let star = |changed: bool| if changed { " *" } else { "" };
+    let ch = &r.changed;
+    // The alias is a room admin's text too (up to 255 bytes).
+    let alias = r.alias.as_deref().map(|a| one_line(a, 255));
+    let title = match (&r.name, &alias) {
+        (Some(n), _) => one_line(n, MAX_NAME),
+        (None, Some(a)) => a.clone(),
+        (None, None) => "(no name)".to_owned(),
+    };
+    let title = match &r.command_name {
+        Some(c) => format!("{title} [{c}]"),
+        None => title,
+    };
+    let mut ids = r.id.to_string();
+    if let Some(a) = &alias {
+        let _ = write!(ids, ", {a}");
+    }
+    let mut bot = vec![r.bot_state.unwrap_or("unknown").to_owned()];
+    bot.extend(r.members.map(|n| format!("{n} members")));
+    bot.extend(r.join_rule.map(|j| format!("join rule {j}")));
+    bot.push(if r.from_command { "added by watch" } else { "config file" }.to_owned());
+    bot.extend(r.upgraded.clone());
+    let mode = match p.mode {
+        Mode::Count => format!("mode count {}", p.count),
+        Mode::Phrase => "mode phrase (phrase set)".to_owned(),
+        m => format!("mode {}", m.as_str()),
+    };
+    let mode_changed = ch.mode.is_some() || ch.count.is_some() || ch.phrase.is_some();
+    let on = |b: bool| if b { "on" } else { "off" };
+    let assigned = [
+        format!("{}{}", if p.enabled { "enabled" } else { "DISABLED" }, star(ch.enabled.is_some())),
+        format!("dry run {}{}", on(r.dry), star(ch.dry_run.is_some())),
+        format!("{mode}{}", star(mode_changed)),
+        format!("timeout {}{}", Human(p.timeout), star(ch.timeout.is_some())),
+        format!("notify {}{}", on(p.notify), star(ch.notify.is_some())),
+        match &p.nick {
+            Some(n) => format!("nick \"{n}\"{}", star(ch.nick.is_some())),
+            None => format!("no nick{}", star(ch.nick.is_some())),
+        },
+        format!("ban_after {}{}", p.ban_after, star(ch.ban_after.is_some())),
+        format!("exemptions {}", r.exemptions.map_or("?".to_owned(), |n| n.to_string())),
+    ];
+    let week = match r.week {
+        Some((passed, kicked, banned)) => format!("7 days: {passed} passed, {kicked} kicked, {banned} banned"),
+        None => "7 days: unavailable".to_owned(),
+    };
+    let lines = [
+        ("room", ids),
+        ("link", matrix_to(&r.id, alias.as_deref())),
+        ("bot", bot.join(", ")),
+        ("assigned", assigned.join(", ")),
+        ("health", format!("powers {}, {} pending, {week}", r.powers, r.pending)),
+    ];
+    let mut out = title;
+    for (label, value) in lines {
+        let _ = write!(out, "\n  {label:<9}{value}");
+    }
+    out
 }

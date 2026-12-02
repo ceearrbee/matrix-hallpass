@@ -17,6 +17,9 @@ use crate::text;
 /// Message bodies are cut to this length. Commands and captcha answers are short.
 pub const MAX_BODY: usize = 4096;
 
+/// Display names in member events are cut to this length (Synapse allows 256 bytes).
+pub const MAX_DISPLAYNAME: usize = 256;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Membership {
     Join,
@@ -56,6 +59,9 @@ pub struct MemberEv {
     pub from_gap: bool,
     pub pre_existing: bool,
     pub state_bot_joined: bool,
+    /// The member's display name in the room, cut to [`MAX_DISPLAYNAME`]; `None` when absent
+    /// or not a string.
+    pub displayname: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +139,8 @@ struct Minimal<'a> {
 #[derive(Deserialize)]
 struct MemberContent {
     membership: Option<String>,
+    /// A value of another type must not drop the event, so it is read untyped.
+    displayname: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +206,8 @@ fn parse_member_from_minimal(
     let unsigned = m.unsigned.and_then(|u| serde_json::from_str::<Unsigned>(u.get()).ok());
     let prev_sender = unsigned.as_ref().and_then(|u| u.prev_sender.clone());
     let prev = unsigned.and_then(|u| u.prev_content).and_then(|c| c.membership).map(|s| Membership::parse(&s));
+    let displayname =
+        content.displayname.as_ref().and_then(|v| v.as_str()).map(|n| text::truncate(n, MAX_DISPLAYNAME).to_owned());
     Some(MemberEv {
         room: room.clone(),
         sender: m.sender.clone()?,
@@ -210,6 +220,7 @@ fn parse_member_from_minimal(
         from_gap,
         pre_existing,
         state_bot_joined,
+        displayname,
     })
 }
 
@@ -380,6 +391,32 @@ mod tests {
         assert_eq!(m.user.as_str(), "@u:x");
         assert_eq!(m.sender.as_str(), "@u:x");
         assert!(!m.pre_existing);
+    }
+
+    /// The display name is kept, cut to `MAX_DISPLAYNAME`; a value that is not a string
+    /// is dropped and the event still parses.
+    #[test]
+    fn member_event_carries_the_display_name() {
+        let member = |content: serde_json::Value| {
+            let ev = tl(serde_json::json!({
+                "type": "m.room.member", "state_key": "@u:x", "sender": "@u:x", "event_id": "$1",
+                "origin_server_ts": 5, "content": content
+            }));
+            let Some(Ev::Member(m)) = timeline_event(&room(), &ev, false) else { panic!("not a member event") };
+            m
+        };
+        assert_eq!(
+            member(serde_json::json!({"membership": "join", "displayname": "Hallpass"})).displayname.as_deref(),
+            Some("Hallpass")
+        );
+        assert_eq!(member(serde_json::json!({"membership": "join"})).displayname, None);
+        assert_eq!(member(serde_json::json!({"membership": "join", "displayname": null})).displayname, None);
+        let odd = member(serde_json::json!({"membership": "join", "displayname": 7}));
+        assert_eq!((odd.membership, odd.displayname), (Membership::Join, None));
+        // Cut at a char boundary: 255 ASCII bytes, then a 2-byte char that does not fit.
+        let long = format!("{}\u{e9}{}", "a".repeat(MAX_DISPLAYNAME - 1), "b".repeat(50));
+        let cut = member(serde_json::json!({"membership": "join", "displayname": long})).displayname.unwrap();
+        assert_eq!(cut, "a".repeat(MAX_DISPLAYNAME - 1));
     }
 
     #[test]

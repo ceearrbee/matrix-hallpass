@@ -162,7 +162,12 @@ impl Audit {
                 "passed" => html.push_str("<b>[Passed]</b>"),
                 "kicked" => html.push_str("<b>[Kicked]</b>"),
                 "banned" => html.push_str("<b>[Banned]</b>"),
-                "challenged" => html.push_str("<b>[Challenged]</b>"),
+                "watching" => html.push_str("<b>[Watching]</b>"),
+                "watching (dry run)" => html.push_str("<b>[Watching (dry run)]</b>"),
+                "powers ok" => html.push_str("<b>[Powers OK]</b>"),
+                "nick" => html.push_str("<b>[Nick]</b>"),
+                "would kick" => html.push_str("<b>[Would kick]</b>"),
+                "would ban" => html.push_str("<b>[Would ban]</b>"),
                 _ => {
                     html.push_str("<b>[");
                     html.push_str(&html_escape(action));
@@ -374,6 +379,33 @@ mod tests {
                 );
             }
             other => panic!("expected Notice, got {other:?}"),
+        }
+    }
+
+    /// The log room shows these actions under their own tags.
+    #[tokio::test]
+    async fn join_power_and_nick_lines_have_readable_tags() {
+        let (actions, rec) = Actions::recording("@bot:example.org".try_into().unwrap());
+        let r: OwnedRoomId = "!r:example.org".try_into().unwrap();
+        let u: matrix_sdk::ruma::OwnedUserId = "@u:example.org".try_into().unwrap();
+        let audit = Audit::start(Some(actions), Some(r.clone()), Duration::from_secs(3600));
+        for (action, tag) in [
+            ("watching", "[Watching]"),
+            ("watching (dry run)", "[Watching (dry run)]"),
+            ("powers ok", "[Powers OK]"),
+            ("nick", "[Nick]"),
+            ("would kick", "[Would kick]"),
+            ("would ban", "[Would ban]"),
+        ] {
+            audit.record_with_label(Level::Info, action, Some((&r, Some("Apple"))), Some(&u), "detail");
+            audit.flush().await;
+            let requests = std::mem::take(&mut *rec.lock().unwrap());
+            let [crate::actions::Request::Notice { body, html, .. }] = &requests[..] else {
+                panic!("expected one notice, got {requests:?}");
+            };
+            assert_eq!(body, &format!("{action} @u:example.org in !r:example.org (Apple): detail"));
+            let html = html.as_deref().unwrap();
+            assert!(html.starts_with(&format!("<b>{tag}</b> <code>@u:example.org</code> in <b>Apple</b>")), "{html}");
         }
     }
 

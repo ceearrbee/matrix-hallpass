@@ -73,6 +73,14 @@ When the same setting is set in several places, the later one in this list wins:
 | ~exempt_invited~        | ~true~                                    | skip joiners invited by someone with power above ~exempt_power_above~; see [[file:how-it-works.org][how-it-works.org]] for invite-only rooms |
 | ~allow_users~           | ~[]~                                      | up to 1000 Matrix IDs                                                                                 |
 | ~allow_servers~         | ~[]~                                      | up to 1000 server names (useful for bridges)                                                          |
+| ~nick~                  | none                                      | the bot's display name in this room; up to 64 bytes, no control characters; see below                 |
+
+** ~nick~
+The bot sets its display name in each watched room it has joined to this value. It sends one ~m.room.member~ event for itself, which needs no power level. The bot compares its name at start, on ~watch~ and on a reload, and sets ~nick~ if the name differs. The log room gets ~[Nick]~ or ~[Error] nick~.
+- With no ~nick~ the bot never touches the name in the room.
+- Removing ~nick~ from the file puts the profile name back on the next reload or restart, if the bot's name in the room is still the one the bot set. A name someone else chose stays. ~unset nick~ in Matrix puts it back at once when no file value is left.
+- The bot saves the name it set in SQLite. A room dropped from the file or ~unwatch~ed keeps its name and its record; if the room is watched again, the check runs again.
+- A profile rename (or another client logged in as the bot) is undone within a minute: the bot puts ~nick~ back when it sees its own member event change, at most once a minute per room. A second rename inside that minute gets ~[Warning] nick~ in the log room and stays until the next change.
 
 * Fixed values
 These have no config key. They are constants in ~src/config.rs~.
@@ -81,5 +89,6 @@ These have no config key. They are constants in ~src/config.rs~.
 - 4: requests to the homeserver at the same time.
 - 2 seconds: joins within this window share one notice.
 - 5 seconds: how often the bot posts to the log room.
+- 1 minute: the least time between two live fixes of the bot's name in a room (~nick~).
 - 30 days: how long ~stats~ records are kept.
 - ~m.room.message~, ~m.sticker~ and events the bot cannot decrypt: the events that count in modes ~any~ and ~count~.

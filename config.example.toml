@@ -72,6 +72,7 @@ exempt_invited = true       # skip joiners invited by someone with power above e
                             # in invite-only rooms, set false or all invited joiners skip the check
 allow_users = []            # e.g. ["@friend:example.org"]
 allow_servers = []          # e.g. ["example.org"]; also useful for bridge servers
+# nick = "Hallpass"         # the bot's display name in each watched room; none: left alone, removed: profile name back
 
 [[room]]
 id = "!abcdefg:example.org"
