@@ -87,7 +87,12 @@ pub(super) fn join_requirement(p: &Policy, left: Duration, dry: bool) -> String 
         Mode::Phrase => "the phrase".to_owned(),
         Mode::Code => "their code".to_owned(),
     };
-    let fate = if p.ban_after == 1 { "banned" } else { "kicked" };
+    // The prior kicks are not read here, so with `ban_after` above 1 the line names the rule.
+    let fate = match p.ban_after {
+        0 => "kicked".to_owned(),
+        1 => "banned".to_owned(),
+        n => format!("kicked (ban at {n} kicks in {})", Human(p.ban_window)),
+    };
     let tail = if dry {
         "dry run: no notice, no kick"
     } else if p.notify {

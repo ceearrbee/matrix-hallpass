@@ -103,13 +103,13 @@ Apple [apple]
 The log room gets one line per decision, in batches of at most 120 lines every 5 seconds.
 | tag                  | meaning                                                                                                    |
 |----------------------+------------------------------------------------------------------------------------------------------------|
-| ~[Watching]~         | someone joined. The line says what they must do, the time they have and what happens if they do not: ~must post any message within 30m or be kicked; notice posted~. ~or be banned~ shows with ~ban_after = 1~; ~no notice (notify off)~ shows when ~notify~ is off. |
+| ~[Watching]~         | someone joined. The line says what they must do, the time they have and what happens if they do not: ~must post any message within 30m or be kicked; notice posted~. ~or be banned~ shows with ~ban_after = 1~, and ~or be kicked (ban at 3 kicks in 30d)~ with a higher ~ban_after~; ~no notice (notify off)~ shows when ~notify~ is off. |
 | ~[Watching (dry run)]~ | the same in dry run. No notice is posted and nobody is removed: ~dry run: no notice, no kick~.            |
 | ~[Would kick]~ / ~[Would ban]~ | dry run only: the removal that would have happened, with the reason                              |
 | ~[Passed]~, ~[Kicked]~, ~[Banned]~ | a joiner answered, or was removed                                                          |
 | ~[Error] missing power~ | the bot lacks a power it needs in a room (kick, ban, redact or send messages)                           |
 | ~[Powers OK]~        | a missing power is back: ~the bot can now kick, redact~. Nothing is posted when a room starts with all powers. |
-| ~[Nick]~             | the bot's display name in a room was set; ~[Error] nick~ says why it failed; ~[Warning] nick~: the name was changed again within a minute and not put back |
+| ~[Nick]~             | the bot's display name in a room was set; ~[Error] nick~ says why it failed; ~[Warning] nick~: the name was changed again within a minute; it is put back when the minute is up |
 
 The ~stats~ counts keep the word "challenged" for joiners who were put under a check. A ~stats~ line and the daily summary show what happened to them:
 #+begin_src text

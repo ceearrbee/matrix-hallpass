@@ -26,9 +26,12 @@ const MIGRATIONS: &[&str] = &[
        added_at INTEGER NOT NULL) WITHOUT ROWID;",
     // 4 -> 5: names `rename` gave config-file rooms; a NULL name clears the file's name.
     "CREATE TABLE room_names(room_id TEXT PRIMARY KEY, name TEXT) WITHOUT ROWID;",
+    // 5 -> 6: no table change. Stored overrides may hold `nick`, which older builds cannot
+    // read and would ignore with every other setting of the room; they refuse version 6.
+    "",
 ];
 /// The newest schema this build reads.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// A joiner who has not yet passed.
 #[derive(Clone, Debug, PartialEq)]
@@ -911,7 +914,7 @@ mod tests {
             s.exec("DROP TABLE room_names; PRAGMA user_version = 4;");
         }
         let s = Store::open(&path).unwrap();
-        assert_eq!(version(&s), 5);
+        assert_eq!(version(&s), SCHEMA_VERSION);
         assert_eq!(s.watched().unwrap()[0].name.as_deref(), Some("main"));
         assert!(s.room_names().unwrap().is_empty());
     }

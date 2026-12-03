@@ -80,7 +80,7 @@ The bot sets its display name in each watched room it has joined to this value. 
 - With no ~nick~ the bot never touches the name in the room.
 - Removing ~nick~ from the file puts the profile name back on the next reload or restart, if the bot's name in the room is still the one the bot set. A name someone else chose stays. ~unset nick~ in Matrix puts it back at once when no file value is left.
 - The bot saves the name it set in SQLite. A room dropped from the file or ~unwatch~ed keeps its name and its record; if the room is watched again, the check runs again.
-- A profile rename (or another client logged in as the bot) is undone within a minute: the bot puts ~nick~ back when it sees its own member event change, at most once a minute per room. A second rename inside that minute gets ~[Warning] nick~ in the log room and stays until the next change.
+- A profile rename (or another client logged in as the bot) is undone within a minute: the bot puts ~nick~ back when it sees its own member event change, at most once a minute per room. A second rename inside that minute gets ~[Warning] nick~ in the log room and is put back when the minute is up.
 
 * Fixed values
 These have no config key. They are constants in ~src/config.rs~.

@@ -630,14 +630,35 @@ pub struct Config {
     pub defaults: PolicyLayer,
     #[serde(default, rename = "room")]
     pub rooms: Vec<RoomConfig>,
+    /// Room names dropped by `drop_reserved_names`, for `warnings`.
+    #[serde(skip)]
+    pub dropped_names: Vec<String>,
 }
 
 impl Config {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path)?;
-        let cfg: Config = toml::from_str(&text)?;
+        Self::parse(&std::fs::read_to_string(path)?)
+    }
+
+    /// Parse and validate a config file's text.
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let mut cfg: Config = toml::from_str(text)?;
+        cfg.drop_reserved_names();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// A newer build can reserve a word that a file already uses as a room name (`short`,
+    /// `nick`). The room is kept without its name, so an upgrade does not stop the bot.
+    fn drop_reserved_names(&mut self) {
+        for room in &mut self.rooms {
+            if let Some(name) = room.name.take_if(|n| crate::commands::is_reserved_word(n)) {
+                self.dropped_names.push(format!(
+                    "room {}: name `{name}` is now a command, setting or keyword; using the room without a name",
+                    room.id
+                ));
+            }
+        }
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -760,13 +781,13 @@ impl Config {
 
     /// Things worth a log line that do not stop the bot. Returned instead of logged inside
     /// `validate`, which runs before logging is set up.
-    pub fn warnings(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = self.dropped_names.clone();
         if self.rooms.is_empty() {
-            out.push("no [[room]] is configured; the bot will only answer commands");
+            out.push("no [[room]] is configured; the bot will only answer commands".to_owned());
         }
         if self.bot.admins.is_empty() {
-            out.push("bot.admins is empty: only room moderators can run commands, and invites are refused");
+            out.push("bot.admins is empty: only room moderators can run commands, and invites are refused".to_owned());
         }
         out
     }
@@ -1069,6 +1090,19 @@ admins = ["@admin:example.org"]
             let err = toml::from_str::<Config>(&text).unwrap().validate().unwrap_err().to_string();
             assert!(err.contains("logging.level"), "{bad}: {err}");
         }
+    }
+
+    /// A room name that a newer build reserved is dropped with a warning; the bot still starts.
+    #[test]
+    fn a_reserved_room_name_in_the_file_is_dropped_not_fatal() {
+        for word in ["short", "nick"] {
+            let text = format!("{BASE}\n[[room]]\nid = \"!a:example.org\"\nname = \"{word}\"\n");
+            let c = Config::parse(&text).unwrap();
+            assert_eq!(c.rooms[0].name, None);
+            assert!(c.warnings().iter().any(|w| w.contains(&format!("`{word}`"))), "{:?}", c.warnings());
+        }
+        let bad = format!("{BASE}\n[[room]]\nid = \"!a:example.org\"\nname = \"Bad Name\"\n");
+        assert!(Config::parse(&bad).is_err(), "other bad names still stop the bot");
     }
 
     #[test]

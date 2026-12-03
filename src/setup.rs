@@ -269,7 +269,7 @@ fn load_existing<R: BufRead, W: Write>(path: &Path, io: &mut Io<R, W>) -> anyhow
         return Ok(None);
     }
     let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    match toml::from_str::<Config>(&text).map_err(anyhow::Error::from).and_then(|c| c.validate().map(|()| c)) {
+    match Config::parse(&text) {
         Ok(c) => Ok(Some(c)),
         Err(e) => {
             io.say(&format!("{} exists but is not valid: {e:#}", path.display()))?;

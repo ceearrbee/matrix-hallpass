@@ -4888,7 +4888,8 @@ async fn a_dropped_nick_leaves_other_names_alone() {
     t.e.check_room(&room(), Vec::new()).await;
     assert!(set_nicks(&t.take()).is_empty(), "never set by the bot");
 
-    t.e.on_result(nick_done(Some("Filed"), Ok(Some("Filed".into()))));
+    // Recorded by a run that still had the nick in the file.
+    t.e.store.set_meta(&nick_applied_key(&room()), "Filed").unwrap();
     t.e.test.own_nicks.insert(room(), Some("Chosen".to_owned()));
     t.e.check_room(&room(), Vec::new()).await;
     assert!(set_nicks(&t.take()).is_empty(), "someone chose another name");
@@ -5040,9 +5041,9 @@ fn the_join_requirement_names_the_action_and_the_consequence() {
     );
     assert_eq!(line(&with(|p| p.ban_after = 1), false), "must post any message within 30m or be banned; notice posted");
     assert_eq!(
-        line(&with(|p| p.ban_after = 2), false),
-        "must post any message within 30m or be kicked; notice posted",
-        "only ban_after = 1 bans the first time"
+        line(&with(|p| (p.ban_after, p.ban_window) = (2, Duration::from_secs(86_400))), false),
+        "must post any message within 30m or be kicked (ban at 2 kicks in 1d); notice posted",
+        "ban_after above 1 names the rule; the prior kicks are not read"
     );
     assert_eq!(
         line(&with(|p| p.notify = false), false),
@@ -5265,4 +5266,78 @@ async fn status_shows_the_nick() {
     assert!(r.contains(", nick Hallpass, powers:"), "{r}");
     let mut t = T::new("name = \"main\"");
     assert!(!ask(&mut t, "$st", "status main").await.contains("nick"));
+}
+
+/// Two quick nick changes that finish out of order: the late result of the old nick does not
+/// overwrite the record, and the current nick is sent again.
+#[tokio::test]
+async fn a_late_result_for_an_old_nick_resends_the_current_one() {
+    let mut t = T::new("name = \"main\"");
+    ask_any(&mut t, "$n1", "nick main A").await;
+    ask_any(&mut t, "$n2", "nick main B").await;
+    t.take();
+    t.e.on_result(nick_done(Some("B"), Ok(Some("B".into()))));
+    assert_eq!(nick_applied(&t).as_deref(), Some("B"));
+    assert!(set_nicks(&t.take()).is_empty(), "the current nick landed");
+    t.e.on_result(nick_done(Some("A"), Ok(Some("A".into()))));
+    assert_eq!(nick_applied(&t).as_deref(), Some("B"), "the stale result is not recorded");
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), Some("B".to_owned()))], "B is sent again");
+
+    // Unset while A was in flight: the late A result puts the profile name back.
+    ask_any(&mut t, "$n3", "unset main nick").await;
+    t.take();
+    t.e.on_result(nick_done(Some("A"), Ok(Some("A".into()))));
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), None)]);
+}
+
+/// A rename inside the cooldown is put back by the timers once the cooldown ends, and a
+/// rename back to the nick before then cancels it.
+#[tokio::test]
+async fn a_rename_within_the_cooldown_is_put_back_when_it_ends() {
+    let past = || Instant::now().checked_sub(config::NICK_FIX_COOLDOWN + Duration::from_secs(1)).unwrap();
+    let mut t = T::new("nick = \"Hallpass\"");
+    t.feed(vec![bot_member("$r1", Some("A"))]).await;
+    t.feed(vec![bot_member("$r2", Some("B"))]).await;
+    assert_eq!(set_nicks(&t.take()).len(), 1, "one fix inside the cooldown");
+    t.e.fix_nicks();
+    assert!(set_nicks(&t.take()).is_empty(), "still inside the cooldown");
+    t.e.room_mut(&room()).nick_fixed_at = Some(past());
+    t.e.fix_nicks();
+    assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), Some("Hallpass".to_owned()))]);
+    t.e.fix_nicks();
+    assert!(set_nicks(&t.take()).is_empty(), "sent once");
+
+    t.feed(vec![bot_member("$r3", Some("C"))]).await;
+    t.feed(vec![bot_member("$r4", Some("Hallpass"))]).await;
+    t.e.room_mut(&room()).nick_fixed_at = Some(past());
+    t.e.fix_nicks();
+    assert!(set_nicks(&t.take()).is_empty(), "the name is right again: nothing to put back");
+}
+
+/// `[Powers OK]` names only powers the bot got back, and a setting that needs a power the bot
+/// lacks is reported at once; one that stops needing it is dropped quietly.
+#[tokio::test]
+async fn missing_powers_follow_setting_changes() {
+    async fn levels(t: &mut T, pl: RoomPowerLevels) -> Vec<String> {
+        t.e.test.room_power_levels.insert(room(), pl);
+        t.e.on_power_levels(&room()).await;
+        t.e.audit.flush().await;
+        log_lines(&t.take())
+    }
+    async fn cmd(t: &mut T, id: &str, body: &str) -> Vec<String> {
+        ask_any(t, id, body).await;
+        t.e.audit.flush().await;
+        let lines = log_lines(&t.take()).join("\n");
+        lines.lines().filter(|l| l.contains("power")).map(str::to_owned).collect()
+    }
+    let cannot_ban = "[error] missing power in !room:x: the bot cannot ban; raise its power level";
+    let mut t = T::new("name = \"main\"\nban_after = 2");
+    log_room(&mut t);
+    // Ban needs 50; the bot has 20, enough for kick and redact at 10.
+    assert_eq!(levels(&mut t, bot_levels(20, 10, 10)).await, [cannot_ban]);
+    assert!(cmd(&mut t, "$p1", "set main ban_after 0").await.is_empty(), "no longer needed: quiet");
+    assert_eq!(cmd(&mut t, "$p2", "set main ban_after 3").await, [cannot_ban], "needed again: reported");
+    assert!(cmd(&mut t, "$p3", "set main ban_after 0").await.is_empty());
+    // Ban came back while it was not needed: no line names it.
+    assert!(levels(&mut t, bot_levels(60, 10, 10)).await.is_empty());
 }

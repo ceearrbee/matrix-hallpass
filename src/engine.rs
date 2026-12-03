@@ -367,6 +367,16 @@ impl Powers {
         }
         missing
     }
+
+    /// Whether the bot holds a power named by `missing`.
+    fn has(self, what: &str) -> bool {
+        match what {
+            "kick" => self.kick,
+            "ban" => self.ban,
+            "redact" => self.redact,
+            _ => self.send,
+        }
+    }
 }
 
 /// A watched room's policy, and the per-room overrides that `set` stored for it.
@@ -421,6 +431,8 @@ struct RoomState {
     nick_fixed_at: Option<Instant>,
     /// The rename inside this cooldown was reported already.
     nick_warned: bool,
+    /// A rename inside the cooldown waits to be put back when it ends (`fix_nicks`).
+    nick_fix_due: bool,
 }
 
 /// Rooms past this many keep state only for watched and admin rooms: the rest is cache.
@@ -1227,6 +1239,19 @@ impl Engine {
         if was_dry && !self.cfg.dry(&self.policy(room)) {
             self.leave_dry_run(room);
         }
+        self.refresh_missing(room);
+    }
+
+    /// Recompute what the bot lacks after a policy change, from the powers last seen. A newly
+    /// needed power is reported; one no longer needed is dropped from the list quietly.
+    fn refresh_missing(&mut self, room: &RoomId) {
+        let Some(powers) = self.rooms.get(room).and_then(|r| r.powers) else { return };
+        let missing = powers.missing(&self.policy(room));
+        let before = std::mem::replace(&mut self.room_mut(room).missing, missing.clone());
+        if missing.iter().any(|m| !before.contains(m)) {
+            let detail = format!("the bot cannot {}; raise its power level", missing.join(", "));
+            self.audit_record(Level::Error, "missing power", Some(room), None, &detail);
+        }
     }
 
     fn save(&mut self, key: &Key) {
@@ -1280,6 +1305,7 @@ impl Engine {
         self.file_bot = new_cfg.bot.clone();
         for (room, conf) in confs {
             self.room_mut(&room).conf = Some(conf);
+            self.refresh_missing(&room);
         }
         for st in self.rooms.values_mut() {
             st.power_cache = None;
@@ -1471,6 +1497,7 @@ impl Engine {
             return;
         }
         self.flush_challenges();
+        self.fix_nicks();
         self.daily_summary(now);
         if Instant::now() >= self.next_maintenance {
             self.next_maintenance = Instant::now() + MAINTENANCE_EVERY;
@@ -1868,38 +1895,74 @@ impl Engine {
                     (None, Some(p)) => format!("back to the profile name \"{p}\""),
                     (None, None) => "back to the profile name (the account has none)".to_owned(),
                 };
+                self.audit_record(Level::Info, "nick", Some(room), None, &detail);
+                // A result for a nick the room no longer has (two quick changes that finished
+                // out of order) may have landed last: send the current one again.
+                if self.is_watched(room) {
+                    let current = self.policy(room).nick;
+                    if current.as_deref() != nick {
+                        self.send(Outgoing::SetNick { room: room.to_owned(), nick: current });
+                        return;
+                    }
+                }
                 let key = nick_applied_key(room);
                 match nick {
                     Some(n) => self.write(|s| s.set_meta(&key, n)),
                     None => self.write(|s| s.delete_meta(&key)),
                 }
-                self.audit_record(Level::Info, "nick", Some(room), None, &detail);
             }
             Err(why) => self.audit_record(Level::Error, "nick", Some(room), None, &why),
         }
     }
 
     /// The bot's own member event in a watched room, from a live batch: a display name other
-    /// than the room's `nick` is put back, at most once per `NICK_FIX_COOLDOWN`.
+    /// than the room's `nick` is put back, at most once per `NICK_FIX_COOLDOWN`. A rename
+    /// inside the cooldown is put back when it ends (`fix_nicks`).
     fn on_own_member(&mut self, ev: &MemberEv) {
         let Some(want) = self.policy(&ev.room).nick else { return };
+        let st = self.room_mut(&ev.room);
         if ev.displayname.as_deref() == Some(want.as_str()) {
+            st.nick_fix_due = false;
             return;
         }
-        let st = self.room_mut(&ev.room);
         if st.nick_fixed_at.is_some_and(|at| at.elapsed() < config::NICK_FIX_COOLDOWN) {
+            st.nick_fix_due = true;
             if !std::mem::replace(&mut st.nick_warned, true) {
                 let detail = format!(
-                    "the bot's name was changed again within {}s; it is not put back until the next change",
+                    "the bot's name was changed again within {}s; it is put back when that time is up",
                     config::NICK_FIX_COOLDOWN.as_secs()
                 );
                 self.audit_record(Level::Warn, "nick", Some(&ev.room), None, &detail);
             }
             return;
         }
+        self.fix_nick(&ev.room, want);
+    }
+
+    fn fix_nick(&mut self, room: &RoomId, want: String) {
+        let st = self.room_mut(room);
         st.nick_fixed_at = Some(Instant::now());
         st.nick_warned = false;
-        self.send(Outgoing::SetNick { room: ev.room.clone(), nick: Some(want) });
+        st.nick_fix_due = false;
+        self.send(Outgoing::SetNick { room: room.to_owned(), nick: Some(want) });
+    }
+
+    /// Put back the names that were changed during a cooldown that has now ended.
+    fn fix_nicks(&mut self) {
+        let due: Vec<OwnedRoomId> = self
+            .rooms
+            .iter()
+            .filter(|(_, st)| {
+                st.nick_fix_due && st.nick_fixed_at.is_none_or(|at| at.elapsed() >= config::NICK_FIX_COOLDOWN)
+            })
+            .map(|(r, _)| r.clone())
+            .collect();
+        for room in due {
+            match self.is_watched(&room).then(|| self.policy(&room).nick).flatten() {
+                Some(want) => self.fix_nick(&room, want),
+                None => self.room_mut(&room).nick_fix_due = false,
+            }
+        }
     }
 
     async fn on_member(&mut self, ev: MemberEv, initial: bool) {
@@ -2362,10 +2425,12 @@ impl Engine {
         if self.room_mut(room).powers.replace(now_powers) != Some(now_powers) {
             let missing = now_powers.missing(&policy);
             let before = std::mem::replace(&mut self.room_mut(room).missing, missing.clone());
+            // Only powers the bot really got back: `before` may name one the policy no longer
+            // needs. Nothing to say at first sight of a room, or when nothing was missing.
+            let back: Vec<&str> = before.iter().copied().filter(|w| now_powers.has(w)).collect();
             if missing.is_empty() {
-                // Nothing to say at first sight of a room, or when nothing was missing.
-                if !before.is_empty() {
-                    let detail = format!("the bot can now {}", before.join(", "));
+                if !back.is_empty() {
+                    let detail = format!("the bot can now {}", back.join(", "));
                     self.audit_record(Level::Info, "powers ok", Some(room), None, &detail);
                 }
             } else if missing != before {
