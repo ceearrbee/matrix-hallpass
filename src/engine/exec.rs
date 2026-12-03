@@ -973,7 +973,7 @@ impl Engine {
         let week = match self.store.stats_since(room, now - 7 * DAY_MS) {
             Ok(c) => {
                 let n = |kind: &str| c.get(kind).copied().unwrap_or(0);
-                Some((n("passed"), n("kicked"), n("banned")))
+                Some((n("passed"), n("left"), n("kicked"), n("banned")))
             }
             Err(e) => {
                 self.record_db_err(&e);

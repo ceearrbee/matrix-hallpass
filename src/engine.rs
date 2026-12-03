@@ -1940,7 +1940,8 @@ impl Engine {
                 }
                 let by_bot = ev.sender == self.bot;
                 let banned = ev.membership == Membership::Ban;
-                self.on_leave(&(ev.room.clone(), ev.user.clone()), by_bot, banned);
+                let by_user = ev.sender == ev.user;
+                self.on_leave(&(ev.room.clone(), ev.user.clone()), by_bot, by_user, banned);
             }
             _ => {}
         }
@@ -2232,7 +2233,7 @@ impl Engine {
         Ok(())
     }
 
-    fn on_leave(&mut self, key: &Key, by_bot: bool, banned: bool) {
+    fn on_leave(&mut self, key: &Key, by_bot: bool, by_user: bool, banned: bool) {
         self.refresh_room_label(&key.0);
         // The bot's own Leave or Ban of a user it was removing is its removal landing.
         let our_kick = by_bot
@@ -2241,6 +2242,9 @@ impl Engine {
                     && e.p.extra.removal != RemoveState::Landed
                     && (e.phase == Phase::Removing || e.p.extra.removal != RemoveState::Idle)
             });
+        if !by_bot {
+            self.count_departure(key, by_user);
+        }
         // Keep a tombstone until the deadline so a rejoin keeps the same clock.
         self.mark_left(key, now_ms());
         self.dequeue_challenge(key);
@@ -2248,6 +2252,19 @@ impl Engine {
         if our_kick {
             self.on_kick_landed(key, banned);
         }
+    }
+
+    /// Record `left` (the user left) or `removed_by_other` (someone else removed them) for
+    /// a live entry that has not failed yet, once per entry.
+    fn count_departure(&mut self, key: &Key, by_user: bool) {
+        let Some(e) = self.entries.get_mut(key) else { return };
+        if e.p.left_at.is_some() || e.p.extra.fail_reason.is_some() || e.p.extra.departure_counted {
+            return;
+        }
+        e.p.extra.departure_counted = true;
+        let kind = if by_user { "left" } else { "removed_by_other" };
+        self.save(key);
+        self.write(|s| s.record_stat(now_ms(), &key.0, kind));
     }
 
     /// The bot's kick or ban landed. While its request is in flight the result finishes
@@ -2721,6 +2738,8 @@ impl Engine {
         if self.cfg.dry(&policy) {
             let action = if ban { "would ban" } else { "would kick" };
             let detail = e.p.extra.fail_reason.clone().unwrap_or_default();
+            let kind = if ban { "would_ban" } else { "would_kick" };
+            self.write(|s| s.record_stat(now, &key.0, kind));
             self.audit_record(Level::Info, action, Some(&key.0), Some(&key.1), &detail);
             self.remove(key);
             self.dequeue_challenge(key);
@@ -2767,6 +2786,7 @@ impl Engine {
         let why = match result {
             Ok(()) => {
                 let done = if ban { "banned" } else { "kicked" };
+                self.write(|s| s.record_stat(now_ms(), room, done));
                 self.audit_record(
                     Level::Info,
                     "manual_remove",

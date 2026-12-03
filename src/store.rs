@@ -89,6 +89,8 @@ pub struct Extra {
     /// The restart grace was given for the current deadline; a restart loop must not
     /// grant it again. Cleared when the entry gets a new deadline.
     pub grace_given: bool,
+    /// A `left` or `removed_by_other` stat was recorded, so a leave/rejoin loop counts once.
+    pub departure_counted: bool,
 }
 
 /// Progress of the removal of one join. The engine saves it before each request leaves, so

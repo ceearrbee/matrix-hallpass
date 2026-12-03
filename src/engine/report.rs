@@ -55,17 +55,26 @@ pub(super) fn format_policy_lines(header: &str, p: &Policy, o: &PolicyLayer) -> 
 }
 
 /// One line of the `stats` reply: the counts of one room (or all rooms) and who is pending.
+/// Overflow and dry-run counts show only when nonzero.
 pub(super) fn format_stats_line(who: &str, pending: usize, counts: &HashMap<String, u64>) -> String {
     let n = |kind: &str| counts.get(kind).copied().unwrap_or(0);
-    format!(
-        "{who}: {pending} pending, {} challenged, {} passed, {} timed out, {} wrong answers, {} kicked, {} banned",
+    let mut line = format!(
+        "{who}: {pending} pending, {} challenged, {} passed, {} timed out, {} wrong answers, {} left, {} kicked, {} banned, {} removed by others",
         n("challenged"),
         n("passed"),
         n("timed_out"),
         n("wrong_answers"),
+        n("left"),
         n("kicked"),
         n("banned"),
-    )
+        n("removed_by_other"),
+    );
+    for (kind, label) in [("overflow", "overflow"), ("would_kick", "would kick"), ("would_ban", "would ban")] {
+        if n(kind) > 0 {
+            let _ = write!(line, ", {} {label}", n(kind));
+        }
+    }
+    line
 }
 
 /// What a joiner must do, for the join line in the log room: `must post any message within
@@ -129,8 +138,8 @@ pub(super) struct RoomOverview {
     pub exemptions: Option<u64>,
     pub powers: String,
     pub pending: usize,
-    /// Passed, kicked and banned in the last 7 days.
-    pub week: Option<(u64, u64, u64)>,
+    /// Passed, left, kicked and banned in the last 7 days.
+    pub week: Option<(u64, u64, u64, u64)>,
 }
 
 /// A matrix.to link: the alias, else the room ID with its server as `via`.
@@ -190,7 +199,9 @@ pub(super) fn format_room_block(r: &RoomOverview) -> String {
         format!("exemptions {}", r.exemptions.map_or("?".to_owned(), |n| n.to_string())),
     ];
     let week = match r.week {
-        Some((passed, kicked, banned)) => format!("7 days: {passed} passed, {kicked} kicked, {banned} banned"),
+        Some((passed, left, kicked, banned)) => {
+            format!("7 days: {passed} passed, {left} left, {kicked} kicked, {banned} banned")
+        }
         None => "7 days: unavailable".to_owned(),
     };
     let lines = [

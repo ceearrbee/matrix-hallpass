@@ -1321,7 +1321,7 @@ async fn stats_command_prints_one_line_per_room() {
     assert_eq!(lines.len(), 2, "all rooms, then the one watched room: {body}");
     assert_eq!(
         lines[0],
-        "all rooms: 1 pending, 1 challenged, 1 passed, 0 timed out, 0 wrong answers, 1 kicked, 0 banned"
+        "all rooms: 1 pending, 1 challenged, 1 passed, 0 timed out, 0 wrong answers, 0 left, 1 kicked, 0 banned, 0 removed by others"
     );
     assert!(lines[1].starts_with("!room:x: 1 pending, 1 challenged, 1 passed"), "{body}");
 
@@ -1833,10 +1833,10 @@ async fn direct_kick_and_ban_non_pending_user() {
     assert!(err_lookup.contains("power level lookup failed"));
 }
 
-/// A moderator's removal of a user who is not pending is audited from its own result,
-/// which is neither a stat nor a pending entry's result.
+/// A moderator's removal of a user who is not pending is audited from its own result. A
+/// success counts in `stats`, but not toward a ban (no `kicks` row).
 #[tokio::test]
-async fn moderator_removal_results_are_audited_without_stats() {
+async fn moderator_removal_results_are_audited_and_counted() {
     let (actions, rec) = Actions::recording(BOT.try_into().unwrap());
     let (_tx, rx) = mpsc::channel(1024);
     let audit = Audit::start(Some(actions.clone()), Some("!log:x".try_into().unwrap()), Duration::from_secs(3600));
@@ -1866,7 +1866,8 @@ async fn moderator_removal_results_are_audited_without_stats() {
     assert_eq!(moderates(&notices), vec![("@target:x".into(), false)], "no retry after the 429");
 
     let counts = e.store.stats(None).unwrap();
-    assert_eq!((counts.get("kicked"), counts.get("banned")), (None, None));
+    assert_eq!((counts.get("kicked"), counts.get("banned")), (Some(&1), None));
+    assert_eq!(e.store.kicks_since(&room(), &target, 0).unwrap(), 0);
 }
 
 #[tokio::test]
@@ -2731,6 +2732,42 @@ async fn leave_event_before_the_kick_result_counts_once() {
     assert!(t.pending("@u:x").is_none());
     assert_eq!(kicks(&t, "@u:x"), 1);
     assert!(removes(&t.take()).is_empty());
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert_eq!((counts.get("kicked"), counts.get("left"), counts.get("removed_by_other")), (Some(&1), None, None));
+}
+
+/// A pending user who leaves counts once as `left`, through a leave and rejoin loop.
+#[tokio::test]
+async fn a_pending_user_who_leaves_counts_once_as_left() {
+    let mut t = T::new("");
+    t.feed(vec![join("@u:x", "$j", None)]).await;
+    t.feed(vec![leave("@u:x", "$l1")]).await;
+    t.feed(vec![join("@u:x", "$j2", Some(Membership::Leave))]).await;
+    t.feed(vec![leave("@u:x", "$l2")]).await;
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert_eq!((counts.get("left"), counts.get("removed_by_other")), (Some(&1), None));
+}
+
+/// Someone else's kick of a pending user counts as `removed_by_other`, not as the bot's kick.
+#[tokio::test]
+async fn another_users_kick_counts_as_removed_by_other() {
+    let mut t = T::new("");
+    t.feed(vec![join("@u:x", "$j", None)]).await;
+    t.feed(vec![leave_by("@mod:x", "@u:x", "$l")]).await;
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert_eq!((counts.get("removed_by_other"), counts.get("left"), counts.get("kicked")), (Some(&1), None, None));
+}
+
+/// A dry-run timeout counts `would_kick`, and no kick.
+#[tokio::test]
+async fn dry_run_timeout_counts_would_kick() {
+    let mut t = T::new("dry_run = true");
+    t.feed(vec![join("@u:x", "$j", None)]).await;
+    t.after(61_000);
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert_eq!((counts.get("timed_out"), counts.get("would_kick"), counts.get("kicked")), (Some(&1), Some(&1), None));
+    let line = report::format_stats_line("r", 0, &counts);
+    assert!(line.ends_with("0 removed by others, 1 would kick"), "{line}");
 }
 
 /// An unreadable `recent_commands` row fails the start, as other stored settings do;
@@ -5116,7 +5153,7 @@ async fn rooms_shows_each_room_with_nick_and_pending_count() {
         block[3],
         "  assigned enabled, dry run off, mode count 3, timeout 5m *, notify on, nick \"Hallpass\", ban_after 0, exemptions 1"
     );
-    assert_eq!(block[4], "  health   powers missing redact, 2 pending, 7 days: 2 passed, 1 kicked, 0 banned");
+    assert_eq!(block[4], "  health   powers missing redact, 2 pending, 7 days: 2 passed, 0 left, 1 kicked, 0 banned");
     assert_eq!(lines.last(), Some(&"* = changed by command"));
 }
 
