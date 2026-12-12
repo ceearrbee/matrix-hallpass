@@ -69,6 +69,7 @@ Short names for settings:
 | ~config [room]~ / ~config bot~      | a room's settings, ~*~ marks values changed by command; ~bot~: the bot settings and defaults       |
 | ~<setting> [room] [value]~          | set a setting, or show it without a value                                                          |
 | ~enable [room]~ / ~disable [room]~  | turn checks on or off for the room                                                                 |
+| ~disable [room] <time>~             | turn checks off for 1m to 30d (~disable kagi 6h~), then on again; ~enable [room] <time>~ is the reverse. A later ~enable~, ~disable~, ~set enabled~, ~unset enabled~ or ~reset~ cancels the timer. ~config~ and ~status~ show the time left |
 | ~nick [room] [text]~                | set the bot's display name in the room (~nick~ setting); ~unset nick~ puts the profile name back; a rename is undone within a minute |
 | ~rooms~                             | the bot, then each watched room: names, link, connection, settings, powers, pending; see below     |
 | ~rooms <room>~ / ~rooms short~      | one room's block / one line per room                                                               |

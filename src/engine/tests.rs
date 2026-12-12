@@ -5341,3 +5341,149 @@ async fn missing_powers_follow_setting_changes() {
     // Ban came back while it was not needed: no line names it.
     assert!(levels(&mut t, bot_levels(60, 10, 10)).await.is_empty());
 }
+
+fn redacted(reqs: &[Request]) -> Vec<String> {
+    reqs.iter()
+        .filter_map(|r| match r {
+            Request::Redact { ids, .. } => Some(ids.iter().map(ToString::to_string).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// `redact_on_removal`: a moderator's kick of a pending user redacts what the bot saw, once.
+#[tokio::test]
+async fn removal_by_other_redacts_messages() {
+    let mut t = T::new("mode = \"count\"\ncount = 5\nredact_on_removal = true\nredact_challenge = false");
+    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.feed(vec![join("@u:x", "$j", None)]).await;
+    t.feed(vec![text("@u:x", "$m1", "spam"), text("@u:x", "$m2", "spam")]).await;
+    t.take();
+    t.feed(vec![leave_by(ADMIN, "@u:x", "$k")]).await;
+    let mut ids = redacted(&t.take());
+    ids.sort();
+    assert_eq!(ids, ["$m1", "$m2"]);
+    assert!(t.pending("@u:x").unwrap().extra.removal_redacted);
+    // A later ban of the same join sends nothing again.
+    let Ev::Member(mut ban) = leave_by(ADMIN, "@u:x", "$b") else { unreachable!() };
+    ban.membership = Membership::Ban;
+    t.feed(vec![Ev::Member(ban)]).await;
+    assert!(redacted(&t.take()).is_empty());
+}
+
+/// Off by default, and a user who leaves on their own keeps their messages.
+#[tokio::test]
+async fn removal_redaction_needs_setting_and_other_sender() {
+    for (extra, sender) in [("", ADMIN), ("redact_on_removal = true", "@u:x")] {
+        let mut t = T::new(&format!("mode = \"count\"\ncount = 5\nredact_challenge = false\n{extra}"));
+        t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+        t.feed(vec![join("@u:x", "$j", None)]).await;
+        t.feed(vec![text("@u:x", "$m1", "hi")]).await;
+        t.take();
+        t.feed(vec![leave_by(sender, "@u:x", "$k")]).await;
+        assert!(redacted(&t.take()).is_empty(), "{extra} {sender}");
+    }
+}
+
+/// Dry run redacts nothing.
+#[tokio::test]
+async fn removal_redaction_skipped_in_dry_run() {
+    let mut t = T::new("mode = \"count\"\ncount = 5\nredact_on_removal = true\ndry_run = true");
+    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.feed(vec![join("@u:x", "$j", None)]).await;
+    t.feed(vec![text("@u:x", "$m1", "hi")]).await;
+    t.take();
+    t.feed(vec![leave_by(ADMIN, "@u:x", "$k")]).await;
+    assert!(redacted(&t.take()).is_empty());
+}
+
+/// `disable 6h` turns checks off, saves the reversal, and turns them on when it is due,
+/// across a restart.
+#[tokio::test]
+async fn timed_disable_turns_back_on() {
+    let dir = TempDir::new("toggle");
+    let db = dir.db();
+    let mut t = T::on(&db, "");
+    t.feed(vec![text(ADMIN, "$c", ".hallpass disable 6h")]).await;
+    let reqs = t.take();
+    assert!(
+        reqs.iter()
+            .any(|r| matches!(r, Request::Notice { body, .. } if body.contains("disabled") && body.contains("6h")))
+    );
+    assert!(!t.e.policy(&room()).enabled);
+    assert!(t.e.describe(&room()).contains("enabled = false * (enabled in"));
+    drop(t);
+    let mut t = T::on(&db, "");
+    assert!(!t.e.policy(&room()).enabled);
+    t.after(3 * 3_600_000);
+    assert!(!t.e.policy(&room()).enabled, "not due yet");
+    t.after(6 * 3_600_000 + 1000);
+    assert!(t.e.policy(&room()).enabled);
+    assert!(t.e.toggles.is_empty());
+    assert_eq!(t.e.store.meta("toggles").unwrap().as_deref(), Some("{}"));
+}
+
+/// A plain `enable`, `set enabled` or `reset` cancels a timed reversal.
+#[tokio::test]
+async fn untimed_change_cancels_timed_toggle() {
+    for cmd in [".hallpass enable", ".hallpass set enabled on", ".hallpass reset"] {
+        let mut t = T::new("");
+        t.feed(vec![text(ADMIN, "$c1", ".hallpass enable 1h")]).await;
+        assert_eq!(t.e.toggles.len(), 1, "{cmd}");
+        t.feed(vec![text(ADMIN, "$c2", cmd)]).await;
+        assert!(t.e.toggles.is_empty(), "{cmd}");
+        t.after(2 * 3_600_000);
+        assert!(t.e.policy(&room()).enabled, "{cmd}");
+    }
+}
+
+/// A moderator's `kick` command counts as a removal by another; an unban does not.
+#[tokio::test]
+async fn removal_redaction_by_command_not_by_unban() {
+    let mut t = T::new("mode = \"count\"\ncount = 5\nredact_on_removal = true\nredact_challenge = false");
+    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.feed(vec![join("@u:x", "$j", None)]).await;
+    t.feed(vec![text("@u:x", "$m1", "spam")]).await;
+    t.feed(vec![text(ADMIN, "$c", ".hallpass kick @u:x")]).await;
+    t.after(0);
+    t.take();
+    let r = removed_result(&t, "@u:x", false);
+    t.e.on_result(r);
+    assert_eq!(redacted(&t.take()), ["$m1"]);
+
+    // The bot's own leave event leaves a tombstone; a moderator's unban later redacts nothing.
+    let mut t = T::new("mode = \"count\"\ncount = 5\nredact_on_removal = true\nredact_challenge = false");
+    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.feed(vec![join("@v:x", "$j", None)]).await;
+    t.feed(vec![text("@v:x", "$m1", "hi")]).await;
+    t.feed(vec![leave_by(BOT, "@v:x", "$l")]).await;
+    t.take();
+    let Ev::Member(mut unban) = leave_by(ADMIN, "@v:x", "$u") else { unreachable!() };
+    unban.prev = Some(Membership::Ban);
+    t.feed(vec![Ev::Member(unban)]).await;
+    assert!(redacted(&t.take()).is_empty());
+}
+
+/// A `set` that fails validation keeps the timed reversal.
+#[tokio::test]
+async fn failed_set_keeps_timed_toggle() {
+    let mut t = T::new("");
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass disable 1h")]).await;
+    t.feed(vec![text(ADMIN, "$c2", ".hallpass set enabled on timeout 1s")]).await;
+    assert_eq!(t.e.toggles.len(), 1);
+}
+
+/// A reversal that comes due while the room is unwatched is stored for its return.
+#[tokio::test]
+async fn timed_toggle_of_unwatched_room_is_stored() {
+    let mut t = T::new("");
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass disable 1h")]).await;
+    t.e.drop_room(&room());
+    let mut cfg = (*t.e.cfg).clone();
+    cfg.rooms.clear();
+    t.e.cfg = Arc::new(cfg);
+    t.after(2 * 3_600_000);
+    assert!(t.e.toggles.is_empty());
+    assert_eq!(t.e.store.overrides(&room()).unwrap().unwrap().enabled, Some(true));
+}

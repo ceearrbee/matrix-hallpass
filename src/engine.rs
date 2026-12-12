@@ -3,7 +3,7 @@
 //! results never race. Requests go to [`Actions`]; the engine itself awaits only SDK
 //! store reads, `/members` and SQLite, each bounded by `ENGINE_OP_TIMEOUT`.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -179,6 +179,16 @@ pub fn now_ms() -> i64 {
 /// but it does fix a request that hangs).
 fn watchdog_ok(since_batch: Duration, sync_failing: bool, attempt_age: Duration) -> bool {
     since_batch < SYNC_STALL || (sync_failing && attempt_age < SYNC_STALL)
+}
+
+/// Meta key holding `Engine::toggles` as JSON.
+const META_TOGGLES: &str = "toggles";
+
+/// A timed `enable`/`disable`: at `at` (ms), checks in the room turn to `enabled`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Toggle {
+    at: i64,
+    enabled: bool,
 }
 
 /// Meta key holding the `nick` the bot last set in a room.
@@ -359,7 +369,7 @@ impl Powers {
         if !self.ban && policy.ban_after > 0 {
             missing.push("ban");
         }
-        if !self.redact && (policy.redact_challenge || policy.redact_replies) {
+        if !self.redact && (policy.redact_challenge || policy.redact_replies || policy.redact_on_removal) {
             missing.push("redact");
         }
         if !self.send && policy.notify {
@@ -465,6 +475,8 @@ pub struct Engine {
     clock_anchor: (i64, Instant),
     /// Event IDs of the last commands handled, oldest first.
     recent_commands: VecDeque<OwnedEventId>,
+    /// Timed `enable`/`disable` reversals, saved in meta `toggles`.
+    toggles: BTreeMap<OwnedRoomId, Toggle>,
     pub config_path: Option<PathBuf>,
     /// `--dry-run` was given; a reload keeps `dry_run` on while it is set.
     pub cli_dry_run: bool,
@@ -673,6 +685,7 @@ impl Engine {
             fatal: None,
             clock_anchor: (last_sync_at, Instant::now()),
             recent_commands: VecDeque::new(),
+            toggles: BTreeMap::new(),
             config_path: None,
             cli_dry_run: false,
             last_sync_at,
@@ -708,6 +721,7 @@ impl Engine {
         engine.check_fatal()?;
         engine.resume_raids();
         engine.load_recent_commands()?;
+        engine.load_toggles()?;
         tracing::info!(pending = engine.entries.len(), rooms = engine.watched_rooms().len(), "engine loaded");
         Ok(engine)
     }
@@ -834,6 +848,70 @@ impl Engine {
                 self.room_mut(&room).overflowing = true;
             }
         }
+    }
+
+    fn load_toggles(&mut self) -> anyhow::Result<()> {
+        // A read error fails the start; an unreadable value is dropped with a warning.
+        if let Some(text) = self.store.meta(META_TOGGLES)? {
+            match serde_json::from_str(&text) {
+                Ok(t) => {
+                    // Saved while the clock was ahead: no reversal waits past the longest time.
+                    let latest = now_ms().saturating_add(ms(config::MAX_TOGGLE_FOR));
+                    self.toggles = t;
+                    for t in self.toggles.values_mut() {
+                        t.at = t.at.min(latest);
+                    }
+                }
+                Err(e) => {
+                    let detail = format!("stored timed enable/disable is unreadable ({e}); it will not run");
+                    tracing::warn!(error = %e, "stored toggles are unreadable");
+                    self.audit_record(Level::Warn, "database error", None, None, &detail);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Save `toggles`; `None` when the write failed.
+    fn save_toggles(&mut self) -> Option<()> {
+        let text = serde_json::to_string(&self.toggles).unwrap_or_default();
+        self.try_write(|s| s.set_meta(META_TOGGLES, &text))
+    }
+
+    /// Run the timed `enable`/`disable` reversals that are due. An unwatched room gets the
+    /// value stored, so it returns in the right state. A database read error retries in a
+    /// minute; a failed write rolls the batch back, so it runs again.
+    fn run_toggles(&mut self, now: i64) {
+        let due: Vec<(OwnedRoomId, Toggle)> =
+            self.toggles.iter().filter(|(_, t)| t.at <= now).map(|(r, t)| (r.clone(), *t)).collect();
+        if due.is_empty() {
+            return;
+        }
+        for (room, t) in due {
+            let action = if t.enabled { "enabled" } else { "disabled" };
+            let result = if self.is_watched(&room) {
+                self.set_enabled(&room, t.enabled)
+            } else {
+                self.store_enabled(&room, t.enabled)
+            };
+            if self.fatal.is_some() {
+                return;
+            }
+            match result {
+                Err(e) if e == DB_FAILED => {
+                    self.toggles.insert(room, Toggle { at: now + 60_000, ..t });
+                    continue;
+                }
+                // A stored setting that no longer validates: reported once, not retried.
+                Err(e) => {
+                    let detail = format!("the timed change to {action} failed: {e}");
+                    self.audit_record(Level::Warn, "setting error", Some(&room), None, &detail);
+                }
+                Ok(()) => self.audit_record(Level::Info, action, Some(&room), None, "the set time ended"),
+            }
+            self.toggles.remove(&room);
+        }
+        self.save_toggles();
     }
 
     fn load_recent_commands(&mut self) -> anyhow::Result<()> {
@@ -1424,6 +1502,9 @@ impl Engine {
         for q in self.rooms.values().flat_map(|st| st.queue.iter().chain(st.welcome.iter())) {
             wake = wake.min((q.since + window).saturating_duration_since(Instant::now()));
         }
+        for t in self.toggles.values() {
+            wake = wake.min(Duration::from_millis(u64::try_from(t.at - now).unwrap_or(0)));
+        }
         wake.min(self.next_maintenance.saturating_duration_since(Instant::now()))
     }
 
@@ -1498,6 +1579,7 @@ impl Engine {
         }
         self.flush_challenges();
         self.fix_nicks();
+        self.run_toggles(now);
         self.daily_summary(now);
         if Instant::now() >= self.next_maintenance {
             self.next_maintenance = Instant::now() + MAINTENANCE_EVERY;
@@ -2004,7 +2086,14 @@ impl Engine {
                 let by_bot = ev.sender == self.bot;
                 let banned = ev.membership == Membership::Ban;
                 let by_user = ev.sender == ev.user;
-                self.on_leave(&(ev.room.clone(), ev.user.clone()), by_bot, by_user, banned);
+                // An unban or a withdrawn invite or knock is no removal.
+                let removal =
+                    banned || !matches!(ev.prev, Some(Membership::Ban | Membership::Invite | Membership::Knock));
+                let key = (ev.room.clone(), ev.user.clone());
+                self.on_leave(&key, by_bot, by_user, banned);
+                if removal && !by_bot && !by_user {
+                    self.redact_removed(&key);
+                }
             }
             _ => {}
         }
@@ -2069,6 +2158,7 @@ impl Engine {
             e.p.needs_verify |= ev.from_gap;
             // Work in flight belongs to the old join: its result is dropped by the join ID check.
             e.p.extra.removal = RemoveState::Idle;
+            e.p.extra.removal_redacted = false;
         }
         let Some(left_at) = e.p.left_at.take() else {
             // Joined again without a leave we saw: a gap. Start the step again with a history check.
@@ -2315,6 +2405,41 @@ impl Engine {
         if our_kick {
             self.on_kick_landed(key, banned);
         }
+    }
+
+    /// `redact_on_removal`: someone else kicked or banned a tracked user, so the messages the
+    /// bot saw from them go. Once per join; a rejoin clears `removal_redacted`.
+    fn redact_removed(&mut self, key: &Key) {
+        let Some(mut x) = self.entries.get(key).map(|e| e.p.extra.clone()) else { return };
+        if self.redact_seen(key, &mut x)
+            && let Some(e) = self.entries.get_mut(key)
+        {
+            e.p.extra = x;
+            self.save(key);
+        }
+    }
+
+    /// Send `x`'s messages for redaction under `redact_on_removal` and mark it done;
+    /// false when nothing changed.
+    fn redact_seen(&mut self, key: &Key, x: &mut Extra) -> bool {
+        let policy = self.policy(&key.0);
+        if !policy.redact_on_removal || self.cfg.dry(&policy) || !self.can_redact(&key.0) || x.removal_redacted {
+            return false;
+        }
+        x.removal_redacted = true;
+        let mut ids: Vec<OwnedEventId> = std::mem::take(&mut x.replies);
+        for id in x.seen.iter().chain(x.utd.iter()) {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        let n = ids.len();
+        if n > 0 {
+            self.send(Outgoing::Redact { room: key.0.clone(), ids, reason: "removed by a moderator" });
+            let detail = format!("{n} message(s) after removal by a moderator");
+            self.audit_record(Level::Info, "redacted", Some(&key.0), Some(&key.1), &detail);
+        }
+        true
     }
 
     /// Record `left` (the user left) or `removed_by_other` (someone else removed them) for
@@ -3175,7 +3300,7 @@ impl Engine {
     }
 
     fn finish(&mut self, key: &Key, how: Resolution) {
-        let Some(e) = self.detach(key, matches!(how, Resolution::Unwatched)) else { return };
+        let Some(mut e) = self.detach(key, matches!(how, Resolution::Unwatched)) else { return };
         let policy = self.policy(&key.0);
         let now = now_ms();
         match &how {
@@ -3199,6 +3324,15 @@ impl Engine {
                 }
             }
             Resolution::Removed { banned } => {
+                // A moderator's `kick`/`ban` command (see `moderate_user`) counts as removal by another.
+                let by_moderator =
+                    e.p.extra
+                        .fail_reason
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("kicked by ") || r.starts_with("banned by "));
+                if by_moderator {
+                    self.redact_seen(key, &mut e.p.extra);
+                }
                 if !e.p.extra.overflow {
                     self.record_kick(&key.0, &key.1, now);
                 }

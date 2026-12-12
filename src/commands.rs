@@ -62,8 +62,10 @@ pub enum Cmd {
     RoomList {
         short: bool,
     },
-    Enable,
-    Disable,
+    /// Turn checks on; with a time, off again after it.
+    Enable(Option<Duration>),
+    /// Turn checks off; with a time, on again after it.
+    Disable(Option<Duration>),
     /// Watch a room (an ID or alias), with an optional short name.
     Watch {
         room: RoomRef,
@@ -162,6 +164,7 @@ Room settings (dry run, check type, timeout, messages):
   {p} config                      show all settings of the room
   {p} set <key> <value> / unset <key> / reset   any setting; reset clears all changes
   {p} enable / disable            turn checks on or off
+  {p} disable 6h                  off for 6 hours, then on again (enable 6h: the reverse)
 
 People:
   {p} pending                     who has not passed yet
@@ -373,8 +376,14 @@ fn parse_rest(rest: &str, prefix: &str, rooms: &[String]) -> Result<Parsed, Stri
         "unexempt" => Cmd::Unexempt(user(&args)?),
         "exemptions" => none(&args).map(|()| Cmd::Exemptions)?,
         "forget" => Cmd::Forget(user(&args)?),
-        "enable" => none(&args).map(|()| Cmd::Enable)?,
-        "disable" => none(&args).map(|()| Cmd::Disable)?,
+        "enable" | "disable" => {
+            let d = match args.as_slice() {
+                [] => None,
+                [d] => Some(toggle_duration(d)?),
+                _ => return Err(format!("usage: {prefix} {verb} [room] [time, e.g. 6h]")),
+            };
+            if verb == "enable" { Cmd::Enable(d) } else { Cmd::Disable(d) }
+        }
         "reset" => none(&args).map(|()| Cmd::Reset)?,
         "config" => match args.as_slice() {
             [] => Cmd::Config { bot: false },
@@ -505,6 +514,16 @@ fn number<T: std::str::FromStr>(v: &str) -> Result<T, String> {
     v.parse().map_err(|_| format!("`{v}` is not a number"))
 }
 
+/// The time of a timed `enable`/`disable`: 1 minute to `MAX_TOGGLE_FOR`.
+fn toggle_duration(v: &str) -> Result<Duration, String> {
+    let d = parse_duration(v)?;
+    let max = crate::config::MAX_TOGGLE_FOR;
+    if d < Duration::from_secs(60) || d > max {
+        return Err(format!("the time must be between 1m and {}", duration::Human(max)));
+    }
+    Ok(d)
+}
+
 fn parse_duration(v: &str) -> Result<Duration, String> {
     duration::parse(v).map_err(|e| e.to_string())
 }
@@ -530,6 +549,7 @@ pub fn set(layer: &mut PolicyLayer, key: &str, value: &str) -> Result<(), String
         "overflow_reason" => layer.overflow_reason = Some(v.to_owned()),
         "redact_replies" => layer.redact_replies = Some(parse_bool(v)?),
         "redact_challenge" => layer.redact_challenge = Some(parse_bool(v)?),
+        "redact_on_removal" => layer.redact_on_removal = Some(parse_bool(v)?),
         "kick_reason" => layer.kick_reason = Some(v.to_owned()),
         "nick" => layer.nick = Some(v.to_owned()),
         "ban_after" => layer.ban_after = Some(number(v)?),
@@ -890,5 +910,19 @@ mod tests {
         assert!(parse_bool("").is_err());
         assert!(parse_bool("maybe").is_err());
         assert!(parse_bool("2").is_err());
+    }
+
+    #[test]
+    fn enable_and_disable_take_a_time() {
+        let rooms = ["kagi".to_owned()];
+        let p = parse(".hallpass disable kagi 6h", ".hallpass", &rooms).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Disable(Some(Duration::from_secs(6 * 3600))));
+        assert_eq!(p.room, Some(RoomRef::Name("kagi".into())));
+        let p = parse(".hallpass enable 30m", ".hallpass", &rooms).unwrap().unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::Enable(Some(Duration::from_secs(1800))), None));
+        assert_eq!(parse(".hallpass enable", ".hallpass", &rooms).unwrap().unwrap().cmd, Cmd::Enable(None));
+        for bad in ["disable 30s", "disable 31d", "disable soon", "disable 1h 2h"] {
+            assert!(parse(&format!(".hallpass {bad}"), ".hallpass", &rooms).unwrap().is_err(), "{bad}");
+        }
     }
 }

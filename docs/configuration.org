@@ -63,6 +63,7 @@ When the same setting is set in several places, the later one in this list wins:
 | ~pass_template~         | none (off)                                | posted after someone answers; up to 2000 bytes; ~{user}~ up to 8 times; one message names up to 25 people |
 | ~redact_replies~        | ~false~                                   | delete the joiner's answers once they pass or are removed                                             |
 | ~redact_challenge~      | ~true~                                    | delete the notice once everyone in it has passed or been removed                                      |
+| ~redact_on_removal~     | ~false~                                   | delete a pending joiner's messages (up to the last 128 the bot counted) when a moderator, another bot or a ~kick~/~ban~ command removes them |
 | ~kick_reason~           | "Did not complete the room check in time" | up to 500 bytes                                                                                       |
 | ~overflow_reason~       | ~kick_reason~                             | kick reason while the room is over ~max_pending_per_room~; up to 500 bytes                            |
 | ~ban_after~             | 0                                         | 0 to 1000; ban on the Nth removal within ~ban_window~; 1 = ban at once; 0 = never                     |

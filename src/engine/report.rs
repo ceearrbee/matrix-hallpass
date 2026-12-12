@@ -39,6 +39,7 @@ pub(super) fn format_policy_lines(header: &str, p: &Policy, o: &PolicyLayer) -> 
         ),
         format!("redact_replies = {}{}", p.redact_replies, mark(o.redact_replies.is_some())),
         format!("redact_challenge = {}{}", p.redact_challenge, mark(o.redact_challenge.is_some())),
+        format!("redact_on_removal = {}{}", p.redact_on_removal, mark(o.redact_on_removal.is_some())),
         format!("kick_reason = {}{}", p.kick_reason, mark(o.kick_reason.is_some())),
         format!("ban_after = {}{}", p.ban_after, mark(o.ban_after.is_some())),
         format!("ban_window = {}{}", Human(p.ban_window), mark(o.ban_window.is_some())),

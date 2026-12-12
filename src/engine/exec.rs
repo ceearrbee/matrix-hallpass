@@ -272,8 +272,8 @@ impl Engine {
             Cmd::Unset(key) => self.cmd_unset(actor, &self.need_room(target)?, &key),
             Cmd::Reset => self.cmd_reset_room(actor, &self.need_room(target)?),
             Cmd::Config { bot } => self.cmd_config(actor, if bot { None } else { target.as_deref() }),
-            Cmd::Enable => self.cmd_enable(actor, &self.need_room(target)?, true),
-            Cmd::Disable => self.cmd_enable(actor, &self.need_room(target)?, false),
+            Cmd::Enable(d) => self.cmd_enable(actor, &self.need_room(target)?, true, d),
+            Cmd::Disable(d) => self.cmd_enable(actor, &self.need_room(target)?, false, d),
             Cmd::Stats { all } => self.cmd_stats(actor, all, target.as_deref()),
             Cmd::RoomList { short } => self.cmd_room_list(actor, short, target.as_deref()).await,
             Cmd::Watch { room, name } => self.cmd_watch(actor, &room, name).await,
@@ -675,6 +675,9 @@ impl Engine {
         }
         let nick_before = self.policy(room).nick;
         self.apply_layer(room, layer)?;
+        if pairs.iter().any(|(k, _)| k == "enabled") {
+            self.cancel_toggle(room)?;
+        }
         self.send_nick_change(room, nick_before);
         self.check_join_rule(room);
         let mut shown = Vec::new();
@@ -800,29 +803,80 @@ impl Engine {
         commands::unset(&mut layer, key)?;
         let nick_before = self.policy(room).nick;
         self.apply_layer(room, layer)?;
+        if key == "enabled" {
+            self.cancel_toggle(room)?;
+        }
         self.send_nick_change(room, nick_before);
         self.check_join_rule(room);
         self.audit_record(Level::Info, "setting reset", Some(room), Some(actor), key);
         Ok(Reply::plain(format!("{key} reset to the config file value")))
     }
 
-    fn cmd_enable(&mut self, actor: &UserId, room: &RoomId, on: bool) -> Result<Reply, String> {
+    /// Turn checks in a room on or off now. Turning off works whatever else is stored.
+    pub(super) fn set_enabled(&mut self, room: &RoomId, on: bool) -> Result<(), String> {
         let mut layer = self.stored_layer(room)?;
         layer.enabled = Some(on);
         if !on && self.cfg.policy_for(room, Some(&layer)).validate().is_err() {
-            // Disabling must work whatever else is stored: save every key, apply this one.
+            // Save every key, apply only this one.
             self.try_write(|s| s.set_overrides(room, &layer)).ok_or(SAVE_FAILED)?;
             let only = PolicyLayer { enabled: Some(false), ..PolicyLayer::default() };
             let policy = self.cfg.policy_for(room, Some(&only));
             self.set_conf(room, RoomConf { policy, overrides: Some(only) });
+            Ok(())
         } else {
-            self.apply_layer(room, layer)?;
+            self.apply_layer(room, layer)
         }
-        self.audit_record(Level::Info, if on { "enabled" } else { "disabled" }, Some(room), Some(actor), "");
-        Ok(Reply::plain(format!("checks {} in {room}", if on { "enabled" } else { "disabled" })))
+    }
+
+    /// Store `enabled` for a room that is not watched now, for when it returns.
+    pub(super) fn store_enabled(&mut self, room: &RoomId, on: bool) -> Result<(), String> {
+        let mut layer = self.stored_layer(room)?;
+        layer.enabled = Some(on);
+        self.try_write(|s| s.set_overrides(room, &layer)).ok_or(SAVE_FAILED)?;
+        Ok(())
+    }
+
+    /// `enable`/`disable`, with `for_` the time until the reverse. Without one, a timed
+    /// reversal still waiting is cancelled.
+    fn cmd_enable(&mut self, actor: &UserId, room: &RoomId, on: bool, for_: Option<Duration>) -> Result<Reply, String> {
+        self.set_enabled(room, on)?;
+        let word = if on { "enabled" } else { "disabled" };
+        let back = if on { "disabled" } else { "enabled" };
+        let had = self.toggles.remove(room).is_some();
+        if let Some(d) = for_ {
+            let at = now_ms().saturating_add(ms(d));
+            self.toggles.insert(room.to_owned(), Toggle { at, enabled: !on });
+        }
+        if (had || for_.is_some()) && self.save_toggles().is_none() {
+            return Err(DB_FAILED.to_owned());
+        }
+        let detail = for_.map_or(String::new(), |d| format!("for {}", Human(d)));
+        self.audit_record(Level::Info, word, Some(room), Some(actor), &detail);
+        let shown = self.room_display(room);
+        Ok(Reply::plain(match for_ {
+            Some(d) => format!("checks {word} in {shown} for {}; {back} again after that", Human(d)),
+            None => format!("checks {word} in {shown}"),
+        }))
+    }
+
+    /// Drop a timed `enable`/`disable` of `room`: a setting change replaces it.
+    pub(super) fn cancel_toggle(&mut self, room: &RoomId) -> Result<(), String> {
+        if self.toggles.remove(room).is_some() {
+            self.save_toggles().ok_or_else(|| DB_FAILED.to_owned())?;
+        }
+        Ok(())
+    }
+
+    /// `enabled` with the time left of a timed `enable`/`disable`, for `config` and `status`.
+    fn toggle_note(&self, room: &RoomId) -> String {
+        self.toggles.get(room).map_or(String::new(), |t| {
+            let left = Duration::from_millis(u64::try_from(t.at - now_ms()).unwrap_or(0));
+            format!(" ({} in {})", if t.enabled { "enabled" } else { "disabled" }, Human(left))
+        })
     }
 
     fn cmd_reset_room(&mut self, actor: &UserId, room: &RoomId) -> Result<Reply, String> {
+        self.cancel_toggle(room)?;
         self.write_cmd(|s| s.remove_overrides(room))?;
         let nick_before = self.policy(room).nick;
         let policy = self.cfg.policy_for(room, None);
@@ -1050,8 +1104,9 @@ impl Engine {
         let errors = self.db_errors;
         let nick = policy.nick.as_deref().map_or(String::new(), |n| format!(", nick {n}"));
         format!(
-            "{room}: {}, mode {}, timeout {}, {pending} pending, {members} members{nick}, powers: {powers}{}",
+            "{room}: {}{}, mode {}, timeout {}, {pending} pending, {members} members{nick}, powers: {powers}{}",
             if policy.enabled { "enabled" } else { "DISABLED" },
+            self.toggle_note(room),
             policy.mode.as_str(),
             Human(policy.timeout),
             if errors > 0 { format!(", {errors} DATABASE ERRORS since start") } else { String::new() }
@@ -1060,7 +1115,15 @@ impl Engine {
 
     pub(super) fn describe(&self, room: &RoomId) -> String {
         let p = self.policy(room);
-        format_policy_lines(&format!("{room} (* = changed by command)"), &p, &self.overrides_of(room))
+        let text = format_policy_lines(&format!("{room} (* = changed by command)"), &p, &self.overrides_of(room));
+        let note = self.toggle_note(room);
+        if note.is_empty() {
+            return text;
+        }
+        text.lines()
+            .map(|l| if l.trim_start().starts_with("enabled = ") { format!("{l}{note}") } else { l.to_owned() })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     pub(super) fn describe_defaults(&self) -> String {

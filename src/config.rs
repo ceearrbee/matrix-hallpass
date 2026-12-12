@@ -28,6 +28,8 @@ pub const MAX_REASON_LEN: usize = 500;
 /// The bot's display name in a room (`nick`).
 pub const MAX_NICK_LEN: usize = 64;
 pub const MAX_ALLOW_ENTRIES: usize = 1000;
+/// The longest `enable`/`disable` with a time.
+pub const MAX_TOGGLE_FOR: Duration = Duration::from_secs(30 * 86_400);
 pub const MAX_BAN_WINDOW: Duration = Duration::from_secs(365 * 86_400);
 pub const MAX_PENDING_PER_ROOM: usize = 1_000_000;
 pub const MAX_BAN_AFTER: u32 = 1000;
@@ -108,6 +110,7 @@ macro_rules! policy_keys {
             pass_template,
             redact_replies,
             redact_challenge,
+            redact_on_removal,
             kick_reason,
             overflow_reason,
             ban_after,
@@ -155,6 +158,8 @@ pub struct PolicyLayer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redact_challenge: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redact_on_removal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kick_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overflow_reason: Option<String>,
@@ -197,6 +202,8 @@ pub struct Policy {
     pub pass_template: Option<String>,
     pub redact_replies: bool,
     pub redact_challenge: bool,
+    /// Redact a pending joiner's messages when someone else kicks or bans them.
+    pub redact_on_removal: bool,
     pub kick_reason: String,
     /// The reason for removals while the room is over `max_pending_per_room`; `None` = `kick_reason`.
     pub overflow_reason: Option<String>,
@@ -228,6 +235,7 @@ impl Default for Policy {
             pass_template: None,
             redact_replies: false,
             redact_challenge: true,
+            redact_on_removal: false,
             kick_reason: "Did not complete the room check in time".to_owned(),
             overflow_reason: None,
             ban_after: 0,
@@ -259,6 +267,7 @@ impl Policy {
             notify,
             redact_replies,
             redact_challenge,
+            redact_on_removal,
             kick_reason,
             ban_after,
             ban_window,

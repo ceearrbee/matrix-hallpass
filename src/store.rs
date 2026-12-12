@@ -94,6 +94,8 @@ pub struct Extra {
     pub grace_given: bool,
     /// A `left` or `removed_by_other` stat was recorded, so a leave/rejoin loop counts once.
     pub departure_counted: bool,
+    /// `redact_on_removal` sent this join's messages for redaction already.
+    pub removal_redacted: bool,
 }
 
 /// Progress of the removal of one join. The engine saves it before each request leaves, so
