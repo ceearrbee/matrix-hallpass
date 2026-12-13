@@ -5,12 +5,12 @@ The config is one TOML file. [[file:../config.example.toml][config.example.toml]
 
 - Check a file: ~matrix-hallpass --config FILE --check-config~.
 - Without ~--config~ the bot reads ~/etc/matrix-hallpass/config.toml~ if it exists, else ~config.toml~ in the state directory.
-- After an edit, send ~SIGHUP~ (~systemctl reload matrix-hallpass~). The bot reloads the file without a restart.
+- After an edit, send ~SIGHUP~ (~systemctl reload matrix-hallpass~, or ~systemctl --user reload matrix-hallpass~ for rootless Quadlet). The bot reloads the file without a restart. Reload failures and stored overrides that mask or conflict with the file are reported in ~log_room~.
 
 * ~[matrix]~: the bot's account
 | key                     | default                                   | notes                                                                   |
 |-------------------------+-------------------------------------------+-------------------------------------------------------------------------|
-| ~homeserver~            | required                                  | https only (http only for localhost, or with ~allow_insecure_http~)     |
+| ~homeserver~            | required                                  | https only (~http://~ allowed for ~localhost~, ~127.0.0.1~, ~[::1]~, or with ~allow_insecure_http~) |
 | ~user_id~               | required                                  | the bot's Matrix ID                                                     |
 | ~device_name~           | ~matrix-hallpass~                         | 1 to 100 bytes                                                          |
 | ~password_file~         | ~$CREDENTIALS_DIRECTORY/password~         | first login only                                                        |
@@ -25,14 +25,21 @@ See [[file:install.org][install.org]], section "Secrets", for file permissions.
 |------------------------+--------------------------------+----------------------------------------------------------------------------------------|
 | ~state_dir~            | ~$STATE_DIRECTORY~ or ~./data~ | created with mode 0700                                                                 |
 | ~command_prefix~       | ~.hallpass~                    | 1 to 16 bytes, no spaces                                                               |
-| ~control_room~         | none                           | private room for operators; commands there must name the room; cannot be watched       |
+| ~control_room~         | none                           | private room for operators; commands there must name the room when 2+ rooms are watched; cannot be watched |
 | ~log_room~             | none                           | gets the record of what the bot did; may be Draupnir's management room; cannot be watched |
-| ~admin_room_only~      | ~true~                         | commands only in the control room or in the watched room they act on; no DMs unless no ~control_room~ is set. With ~false~, the bot accepts an admin's DM invite |
+| ~admin_room_only~      | ~true~                         | restricts where commands and DMs work (see table below)                                |
 | ~admins~               | ~[]~                           | may run every command and invite the bot                                               |
 | ~command_power_level~  | 50                             | room power needed to run commands for that room; 1 to 9007199254740991 (2^53 - 1)      |
 | ~max_pending_per_room~ | 5000                           | 1 to 1,000,000; the raid cap; command: ~maxpending~                                    |
 | ~dry_run~              | ~false~                        | dry run for every room; ~--dry-run~ forces it on; command: ~dryrun all~                |
 | ~daily_summary~        | none (off)                     | UTC time like ~"09:00"~: posts the last 24 hours of ~stats~ per room to the log room each day; command: ~summary~ |
+
+** How ~admin_room_only~ and ~control_room~ interact
+| ~admin_room_only~ | ~control_room~ set | where commands work                                                          |
+|-------------------+--------------------+------------------------------------------------------------------------------|
+| ~true~            | yes                | only in ~control_room~ and inside watched rooms; DMs to the bot are ignored  |
+| ~true~            | no                 | inside watched rooms and in an admin's DM (since no ~control_room~ is set)   |
+| ~false~           | yes or no          | in ~control_room~, inside watched rooms, and in an admin's DM                |
 
 * ~[logging]~
 | key      | default    | notes                                                                                                                |
@@ -41,7 +48,7 @@ See [[file:install.org][install.org]], section "Secrets", for file permissions.
 | ~level~  | ~"info"~   | a log filter such as ~info~ or ~warn,matrix_sdk=error~; ~--check-config~ rejects a bad one; ~RUST_LOG~ overrides it |
 
 * Room settings: ~[defaults]~ and ~[[room]]~
-~[defaults]~ applies to every room. Each ~[[room]]~ table needs an ~id~ (a room ID). It may have a ~name~ for commands: 1 to 32 characters of ~a-z~, ~0-9~, ~-~ and ~_~, and not a command or setting word. It may change any key below.
+~[defaults]~ applies to every room. Each ~[[room]]~ table needs an ~id~ (a room ID). It may have a ~name~ for commands: 1 to 32 characters of ~a-z~, ~0-9~, ~-~ and ~_~, and not a command, setting, or value keyword (~on~, ~off~, ~any~, ~code~, ~now~, ~default~, ~true~, ~false~, ~yes~, ~no~, ~1~, ~0~). It may change any key below.
 
 When the same setting is set in several places, the later one in this list wins:
 1. the built-in default
@@ -49,40 +56,74 @@ When the same setting is set in several places, the later one in this list wins:
 3. the room's ~[[room]]~ table
 4. a ~set~ command in Matrix
 
-| key                     | default                                   | limits and notes                                                                                      |
-|-------------------------+-------------------------------------------+-------------------------------------------------------------------------------------------------------|
-| ~enabled~               | ~true~                                    |                                                                                                       |
-| ~dry_run~               | ~false~                                   | dry run for this room only                                                                            |
-| ~mode~                  | ~"any"~                                   | ~any~, ~count~, ~phrase~ or ~code~                                                                    |
-| ~timeout~               | ~10m~                                     | 10s to 7d                                                                                             |
-| ~count~                 | 3                                         | 1 to 100 (mode ~count~)                                                                               |
-| ~phrase~                | none                                      | needed for mode ~phrase~; up to 200 characters                                                        |
-| ~max_attempts~          | 0                                         | 0 to 100 wrong answers before removal; 0 = no limit                                                   |
-| ~notify~                | ~true~                                    | post a notice when someone joins                                                                      |
-| ~notice_template~       | built in                                  | the join notice; up to 2000 bytes; ~{user}~ up to 8 times; ~{code}~ ~{timeout}~ (or ~{time}~) ~{phrase}~ ~{count}~    |
-| ~group_notice_template~ | built in                                  | one notice for many joiners at once (a raid); names nobody; ~{time}~ ~{phrase}~ ~{count}~              |
-| ~pass_template~         | none (off)                                | posted after someone answers; up to 2000 bytes; ~{user}~ up to 8 times; one message names up to 25 people |
-| ~redact_replies~        | ~false~                                   | delete the joiner's answers once they pass or are removed                                             |
-| ~redact_challenge~      | ~true~                                    | delete the notice once everyone in it has passed or been removed                                      |
-| ~redact_on_removal~     | ~false~                                   | delete a pending joiner's messages (every one while pending, but only the last 128 per user; older ones stay) when a moderator, another bot or a ~kick~/~ban~ command removes them. It redacts only when the remover has the room's redact level, read when the bot handles the removal |
-| ~kick_reason~           | "Did not complete the room check in time" | up to 500 bytes                                                                                       |
-| ~overflow_reason~       | "The room is busy; try again later"       | kick reason while the room is over ~max_pending_per_room~; up to 500 bytes                            |
-| ~ban_after~             | 0                                         | 0 to 1000; ban on the Nth removal within ~ban_window~; 1 = ban at once; 0 = never                     |
-| ~ban_window~            | ~24h~                                     | up to 365d                                                                                            |
-| ~ban_reason~            | "Repeatedly failed the room check"        | up to 500 bytes                                                                                       |
-| ~exempt_power_above~    | 0                                         | 0 to 9007199254740991 (2^53 - 1); joiners with a higher power level skip the check                    |
-| ~remember_passed~       | ~true~                                    | someone who passed once is not checked again                                                          |
-| ~exempt_invited~        | ~true~                                    | skip joiners invited by someone with power above ~exempt_power_above~; see [[file:how-it-works.org][how-it-works.org]] for invite-only rooms |
-| ~allow_users~           | ~[]~                                      | up to 1000 Matrix IDs                                                                                 |
-| ~allow_servers~         | ~[]~                                      | up to 1000 server names (useful for bridges)                                                          |
-| ~nick~                  | none                                      | the bot's display name in this room; up to 64 bytes, no control characters; see below                 |
+** Check mode and timeout
+| key            | default | limits and notes                                                   |
+|----------------+---------+--------------------------------------------------------------------|
+| ~enabled~      | ~true~  | whether checks run in this room                                    |
+| ~dry_run~      | ~false~ | dry run for this room only (global ~[bot] dry_run~ still overrides) |
+| ~mode~         | ~"any"~ | ~any~, ~count~, ~phrase~ or ~code~                                 |
+| ~timeout~      | ~10m~   | 10s to 7d                                                          |
+| ~count~        | 3       | 1 to 100 (mode ~count~)                                            |
+| ~phrase~       | none    | needed for mode ~phrase~; up to 200 characters                     |
+| ~max_attempts~ | 0       | 0 to 100 wrong answers before removal; 0 = no limit                |
 
-** ~nick~
-The bot sets its display name in each watched room it has joined to this value. It sends one ~m.room.member~ event for itself, which needs no power level. The bot compares its name at start, on ~watch~ and on a reload, and sets ~nick~ if the name differs. The log room gets ~[Nick]~ or ~[Error] nick~.
-- With no ~nick~ the bot never touches the name in the room.
-- Removing ~nick~ from the file puts the profile name back on the next reload or restart, if the bot's name in the room is still the one the bot set. A name someone else chose stays. ~unset nick~ in Matrix puts it back at once when no file value is left.
-- The bot saves the name it set in SQLite. A room dropped from the file or ~unwatch~ed keeps its name and its record; if the room is watched again, the check runs again.
-- A profile rename (or another client logged in as the bot) is undone within a minute: the bot puts ~nick~ back when it sees its own member event change, at most once a minute per room. A second rename inside that minute gets ~[Warning] nick~ in the log room and is put back when the minute is up.
+** Notices and templates
+| key                     | default    | limits and notes                                                          |
+|-------------------------+------------+---------------------------------------------------------------------------|
+| ~notify~                | ~true~     | post a notice when someone joins                                          |
+| ~notice_template~       | built in   | per-joiner notice; up to 2000 bytes; ~{user}~ up to 8 times               |
+| ~group_notice_template~ | built in   | one notice for many joiners at once (a raid); names nobody                |
+| ~pass_template~         | none (off) | posted after someone answers; up to 2000 bytes; ~{user}~ up to 8 times; up to 25 people per message |
+
+Built-in ~notice_template~ text by mode:
+- ~any~: ~{user}: welcome! Please send a message within {time}, or you will be removed from the room.~
+- ~count~: ~{user}: welcome! Please send {count} messages within {time}, or you will be removed from the room.~
+- ~phrase~: ~{user}: welcome! To stay, send this exact message within {time}: {phrase}~
+- ~code~: ~{user}: welcome! To stay, send the code {code} within {time}.~
+
+Built-in ~group_notice_template~ text by mode (for ~any~, ~count~, ~phrase~):
+- ~any~: ~Welcome, new members! Please send a message within {time}, or you will be removed from the room.~
+- ~count~: ~Welcome, new members! Please send {count} messages within {time}, or you will be removed from the room.~
+- ~phrase~: ~Welcome, new members! To stay, send this exact message within {time}: {phrase}~
+
+Template placeholders supported:
+| setting                 | ~{user}~ | ~{time}~ / ~{timeout}~ | ~{code}~ | ~{phrase}~ | ~{count}~ |
+|-------------------------+----------+------------------------+----------+------------+-----------|
+| ~notice_template~       | yes      | yes                    | yes      | yes        | yes       |
+| ~group_notice_template~ | no       | yes                    | no       | yes        | yes       |
+| ~pass_template~         | yes      | no                     | no       | no         | no        |
+
+** Redaction and removal reasons
+| key                 | default                                   | limits and notes                                                                                 |
+|---------------------+-------------------------------------------+--------------------------------------------------------------------------------------------------|
+| ~redact_replies~    | ~false~                                   | delete the joiner's answers once they pass or are removed                                        |
+| ~redact_challenge~  | ~true~                                    | delete the notice once everyone in it has passed or been removed                                 |
+| ~redact_on_removal~ | ~false~                                   | delete a pending joiner's messages (last 128 per user) when a moderator, another bot, or a ~kick~/~ban~ command removes them (requires remover redact power) |
+| ~kick_reason~       | "Did not complete the room check in time" | up to 500 bytes (when ~max_attempts~ is exhausted, "Too many wrong answers" is used instead)     |
+| ~overflow_reason~   | "The room is busy; try again later"       | kick reason while the room is over ~max_pending_per_room~; up to 500 bytes                       |
+
+** Ban escalation
+| key          | default                            | limits and notes                                                          |
+|--------------+------------------------------------+---------------------------------------------------------------------------|
+| ~ban_after~  | 0                                  | 0 to 1000; ban on the Nth removal within ~ban_window~; 1 = ban at once; 0 = never |
+| ~ban_window~ | ~24h~                              | up to 365d                                                                |
+| ~ban_reason~ | "Repeatedly failed the room check" | up to 500 bytes                                                           |
+
+** Exemptions and room nick
+| key                  | default | limits and notes                                                                                       |
+|----------------------+---------+--------------------------------------------------------------------------------------------------------|
+| ~exempt_power_above~ | 0       | 0 to 9007199254740991 (2^53 - 1); joiners with a higher power level skip the check                     |
+| ~remember_passed~    | ~true~  | someone who passed once is not checked again                                                           |
+| ~exempt_invited~     | ~true~  | skip joiners invited by someone with power above ~exempt_power_above~; set ~false~ in invite-only rooms |
+| ~allow_users~        | ~[]~    | up to 1000 Matrix IDs; in Matrix, ~set allow_users +@u:s~ / ~-@u:s~ adds/removes without replacing    |
+| ~allow_servers~      | ~[]~    | up to 1000 server names (useful for bridges); supports ~+server~ / ~-server~ in Matrix                 |
+| ~nick~               | none    | the bot's display name in this room; up to 64 bytes, no control characters; see below                  |
+
+*** ~nick~
+The bot sets its display name in each watched room it has joined to this value (requiring no special power level) and logs ~[Nick]~ or ~[Error] nick~ in the log room.
+- Without ~nick~, the bot leaves its display name untouched.
+- Removing ~nick~ from the file (or running ~unset nick~ in Matrix) restores the profile name if the current room name is still the one the bot set.
+- If the profile name or another client changes the bot's display name in the room, hallpass puts ~nick~ back within a minute (and logs ~[Warning] nick~ if it has to repeat the fix).
 
 * Fixed values
 These have no config key. They are constants in ~src/config.rs~.
@@ -93,4 +134,4 @@ These have no config key. They are constants in ~src/config.rs~.
 - 5 seconds: how often the bot posts to the log room.
 - 1 minute: the least time between two live fixes of the bot's name in a room (~nick~).
 - 30 days: how long ~stats~ records are kept.
-- ~m.room.message~, ~m.sticker~ and events the bot cannot decrypt: the events that count in modes ~any~ and ~count~.
+- ~m.room.message~, ~m.sticker~ and (in ~any~ / ~count~ modes) events the bot cannot decrypt: the events that count as messages.

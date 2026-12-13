@@ -36,7 +36,7 @@ The e2e test uses real encrypted rooms: ~examples/e2e_client.rs~ is a small matr
 * Docs and website
 - ~README.org~ is the short overview. The user docs are in ~docs/~: how it works, install, commands, configuration.
 - Keep ~docs/configuration.org~ in step with ~src/config.rs~, and ~docs/commands.org~ with ~src/commands.rs~.
-- ~site/index.html~ is the landing page: one file, no JavaScript. ~pages.yml~ publishes ~site/~ to GitHub Pages on a push that changes it.
+- ~site/~ holds the static multi-page website (~index.html~, ~install.html~, ~admins.html~, ~moderators.html~, ~how-it-works.html~, ~style.css~): pure HTML and CSS, no JavaScript. ~pages.yml~ publishes ~site/~ to GitHub Pages on a push that changes it.
 - Write plain English: short sentences, one fact each, numbers and setting names over adjectives.
 
 * Licence

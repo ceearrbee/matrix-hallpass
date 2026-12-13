@@ -169,15 +169,16 @@ Room settings (dry run, check type, timeout, messages):
 
 People:
   {p} pending                     who has not passed yet
-  {p} pass @user:server           let someone in now
-  {p} kick @user:server / ban @user:server
-  {p} exempt @user:server / unexempt / exemptions
-  {p} forget @user:server         check them again on their next join
+  {p} pass [room] @user:server     let someone in now
+  {p} kick [room] @user:server / ban [room] @user:server
+  {p} exempt [room] @user:server / unexempt [room] @user:server / exemptions [room]
+  {p} forget [room] @user:server  check them again on their next join
 
 Overview:
-  {p} status / stats [all] / config bot
-  {p} rooms [room|short]          each watched room: name, link, settings, powers, pending
-  {p} preview [message|groupmsg|passmsg|kickmsg|fullmsg|banmsg]   a text as it would be posted
+  {p} status [room] / stats [room|all] / config [room|bot]
+  {p} rooms [room|short]          watched rooms: name, link, settings, powers, pending (bot admins)
+  {p} preview [room] [message|groupmsg|passmsg|kickmsg|fullmsg|banmsg]   a text as it would be posted
+  {p} version                     version and build
 
 Rooms (bot admins):
   {p} watch #room:server [name]   watch a room; the bot joins it
@@ -189,9 +190,9 @@ Bot settings (bot admins; stored, they override the config file):
   {p} summary now                 post the last 24 hours' summary now
   {p} maxpending [N|default]      most pending joiners per room
   {p} dryrun all [on|off|default] dry run in every room
-  {p} version                     version and build
 
 {room_note}
+Allowlists: `{p} set allow_users +@u:s` / `-@u:s` adds or removes without replacing the list (same for `allow_servers`).
 Setting names: {keys}
 
 matrix-hallpass {ver} ({rev}; AGPL-3.0-or-later). Source: {src}",
@@ -250,6 +251,9 @@ const VERBS: &[&str] = &[
     "off",
 ];
 
+/// Setting values that cannot be used as room names so `cmd value` is never parsed as `cmd room`.
+const KEYWORDS: &[&str] = &["on", "any", "code", "now", "default", "true", "false", "yes", "no", "1", "0"];
+
 /// Settings `preview` can show: the texts the bot posts or gives as a reason.
 const PREVIEWABLE: &[&str] =
     &["notice_template", "group_notice_template", "pass_template", "kick_reason", "overflow_reason", "ban_reason"];
@@ -265,9 +269,10 @@ pub fn setting_key(word: &str) -> Option<&'static str> {
     KEYS.iter().copied().find(|k| *k == w).or_else(|| ALIASES.iter().find(|(a, _)| *a == w).map(|(_, k)| *k))
 }
 
-/// Whether `word` is a command, setting or alias (room names may not be).
+/// Whether `word` is a command, setting, alias or keyword (room names may not be).
 pub fn is_reserved_word(word: &str) -> bool {
-    VERBS.contains(&word) || setting_key(word).is_some()
+    let w = word.to_ascii_lowercase();
+    VERBS.contains(&w.as_str()) || KEYWORDS.contains(&w.as_str()) || setting_key(&w).is_some()
 }
 
 /// `mode count 3` and `mode phrase TEXT` set the mode and its value together.
@@ -292,7 +297,7 @@ fn tokenize(s: &str) -> Result<Vec<String>, String> {
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' => {
+            '"' | '\u{201c}' | '\u{201d}' => {
                 in_quotes = !in_quotes;
                 have = true;
             }
@@ -354,7 +359,7 @@ fn parse_rest(rest: &str, prefix: &str, rooms: &[String]) -> Result<Parsed, Stri
     let user = |args: &[String]| -> Result<OwnedUserId, String> {
         match args {
             [u] => OwnedUserId::try_from(u.as_str()).map_err(|_| format!("`{u}` is not a user ID (@name:server)")),
-            _ => Err(format!("usage: {verb} [room] <@user:server>")),
+            _ => Err(format!("usage: {prefix} {verb} [room] <@user:server>")),
         }
     };
     let key_of = |k: &str| -> Result<String, String> {
@@ -367,7 +372,7 @@ fn parse_rest(rest: &str, prefix: &str, rooms: &[String]) -> Result<Parsed, Stri
         "stats" => match args.as_slice() {
             [] => Cmd::Stats { all: false },
             [a] if a.eq_ignore_ascii_case("all") => Cmd::Stats { all: true },
-            _ => return Err("usage: stats [room|all]".into()),
+            _ => return Err(format!("usage: {prefix} stats [room|all]")),
         },
         "pending" => none(&args).map(|()| Cmd::Pending)?,
         "pass" => Cmd::Pass(user(&args)?),
@@ -533,6 +538,68 @@ pub fn split_list(v: &str) -> Vec<String> {
     v.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
 }
 
+/// True when `value` is a non-empty list of `+item` / `-item` tokens for `allow_users` / `allow_servers`.
+pub fn is_incremental_list(value: &str) -> bool {
+    let items = split_list(value);
+    !items.is_empty() && items.iter().all(|s| s.starts_with('+') || s.starts_with('-'))
+}
+
+/// Add (`+`) or remove (`-`) entries on `allow_users` or `allow_servers`, starting from `layer`
+/// or `base` so existing entries are preserved.
+pub fn apply_incremental_list(
+    layer: &mut PolicyLayer,
+    base: &crate::config::Policy,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    let items = split_list(value);
+    match key {
+        "allow_users" => {
+            let mut list: Vec<OwnedUserId> =
+                layer.allow_users.clone().unwrap_or_else(|| base.allow_users.iter().cloned().collect());
+            for item in items {
+                let (add, raw) = match item.chars().next() {
+                    Some('+') => (true, &item[1..]),
+                    Some('-') => (false, &item[1..]),
+                    _ => return Err(format!("expected + or - before `{item}`")),
+                };
+                let uid = OwnedUserId::try_from(raw).map_err(|_| format!("`{raw}` is not a user ID"))?;
+                if add {
+                    if !list.contains(&uid) {
+                        list.push(uid);
+                    }
+                } else {
+                    list.retain(|u| u != &uid);
+                }
+            }
+            layer.allow_users = Some(list);
+            Ok(())
+        }
+        "allow_servers" => {
+            let mut list: Vec<OwnedServerName> =
+                layer.allow_servers.clone().unwrap_or_else(|| base.allow_servers.iter().cloned().collect());
+            for item in items {
+                let (add, raw) = match item.chars().next() {
+                    Some('+') => (true, &item[1..]),
+                    Some('-') => (false, &item[1..]),
+                    _ => return Err(format!("expected + or - before `{item}`")),
+                };
+                let srv = OwnedServerName::try_from(raw).map_err(|_| format!("`{raw}` is not a server name"))?;
+                if add {
+                    if !list.contains(&srv) {
+                        list.push(srv);
+                    }
+                } else {
+                    list.retain(|s| s != &srv);
+                }
+            }
+            layer.allow_servers = Some(list);
+            Ok(())
+        }
+        _ => Err(format!("`{key}` does not support + / - incremental edits")),
+    }
+}
+
 /// Set one key on a layer. The caller validates the merged policy afterwards.
 pub fn set(layer: &mut PolicyLayer, key: &str, value: &str) -> Result<(), String> {
     let v = value.trim();
@@ -551,11 +618,21 @@ pub fn set(layer: &mut PolicyLayer, key: &str, value: &str) -> Result<(), String
         "redact_replies" => layer.redact_replies = Some(parse_bool(v)?),
         "redact_challenge" => layer.redact_challenge = Some(parse_bool(v)?),
         "redact_on_removal" => layer.redact_on_removal = Some(parse_bool(v)?),
-        "kick_reason" => layer.kick_reason = Some(v.to_owned()),
+        "kick_reason" => {
+            if v.is_empty() {
+                return Err("kick_reason cannot be empty; use `unset kick_reason` to reset".to_owned());
+            }
+            layer.kick_reason = Some(v.to_owned());
+        }
         "nick" => layer.nick = Some(v.to_owned()),
         "ban_after" => layer.ban_after = Some(number(v)?),
         "ban_window" => layer.ban_window = Some(parse_duration(v)?),
-        "ban_reason" => layer.ban_reason = Some(v.to_owned()),
+        "ban_reason" => {
+            if v.is_empty() {
+                return Err("ban_reason cannot be empty; use `unset ban_reason` to reset".to_owned());
+            }
+            layer.ban_reason = Some(v.to_owned());
+        }
         "exempt_power_above" => layer.exempt_power_above = Some(number(v)?),
         "remember_passed" => layer.remember_passed = Some(parse_bool(v)?),
         "exempt_invited" => layer.exempt_invited = Some(parse_bool(v)?),
@@ -927,5 +1004,26 @@ mod tests {
         for bad in ["disable 30s", "disable 31d", "disable soon", "disable 1h 2h"] {
             assert!(parse(&format!(".hallpass {bad}"), ".hallpass", &rooms).unwrap().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn reserved_words_include_setting_values_case_insensitively() {
+        for w in ["on", "ON", "any", "code", "Code", "now", "default", "true", "false", "yes", "no", "1", "0"] {
+            assert!(is_reserved_word(w), "{w} should be reserved");
+        }
+        assert!(!is_reserved_word("lobby"));
+    }
+
+    #[test]
+    fn curly_quotes_and_usage_prefix_work() {
+        let rooms = [];
+        let p = parse(".hallpass kickmsg \u{201c}Slow down\u{201d}", ".hallpass", &rooms).unwrap().unwrap();
+        assert_eq!(p.cmd, Cmd::Set(vec![("kick_reason".into(), "Slow down".into())]));
+        let err = parse(".hallpass kick", ".hallpass", &rooms).unwrap().unwrap_err();
+        assert!(err.starts_with("usage: .hallpass kick "), "{err}");
+        let err = parse(".hallpass stats extra", ".hallpass", &rooms).unwrap().unwrap_err();
+        assert!(err.starts_with("usage: .hallpass stats "), "{err}");
+        assert!(set(&mut crate::config::PolicyLayer::default(), "kick_reason", "").is_err());
+        assert!(set(&mut crate::config::PolicyLayer::default(), "ban_reason", "").is_err());
     }
 }

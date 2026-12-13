@@ -51,7 +51,6 @@ impl<R: BufRead, W: Write> Io<R, W> {
         Ok(l.trim().to_owned())
     }
 
-    /// An answer, possibly empty.
     fn ask_opt(&mut self, q: &str) -> anyhow::Result<String> {
         write!(self.out, "{q}: ")?;
         self.out.flush()?;
@@ -133,7 +132,6 @@ struct Answers {
     state_dir: Option<PathBuf>,
 }
 
-/// A TOML basic string.
 fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -204,28 +202,48 @@ fn render(a: &Answers) -> String {
 
 /// What to do after setup, with the first commands to try.
 fn next_steps(a: &Answers) -> String {
+    use std::fmt::Write as _;
+
     let p = config::default_prefix();
-    let first = &a.rooms[0];
-    // The control room needs the room named once there are several.
-    let arg = match (&a.log_room, a.rooms.len()) {
-        (Some(_), 2..) => format!(" {}", first.name.clone().unwrap_or_else(|| first.id.to_string())),
-        _ => String::new(),
-    };
     let place = match &a.log_room {
         Some(r) => format!("in the control room {r}"),
+        None if a.rooms.is_empty() => "in a DM with the bot".to_owned(),
         None => "in a watched room".to_owned(),
     };
-    let mut cmds = format!("  {p} help\n  {p} timeout{arg} 15m    time to pass\n");
-    if a.dry_run {
-        use std::fmt::Write as _;
-        let _ = writeln!(cmds, "  {p} dryrun{arg} off     start removing people");
-    }
+    let (step2, cmds) = match a.rooms.as_slice() {
+        [] => {
+            let cmds = format!("  {p} help\n  {p} watch #room:example.org    start watching a room\n");
+            let step2 = format!(
+                "  2. From {}, add a room with `{p} watch` or `[[room]]` in config.toml,\n     \
+                 invite {} and make it a moderator\n     \
+                 (it needs to kick and redact; to ban too if you turn bans on).\n",
+                a.admins[0], a.user,
+            );
+            (step2, cmds)
+        }
+        [first, ..] => {
+            // The control room needs the room named once there are several.
+            let arg = match (&a.log_room, a.rooms.as_slice()) {
+                (Some(_), [_, _, ..]) => {
+                    format!(" {}", first.name.clone().unwrap_or_else(|| first.id.to_string()))
+                }
+                _ => String::new(),
+            };
+            let mut cmds = format!("  {p} help\n  {p} timeout{arg} 15m    time to pass\n");
+            if a.dry_run {
+                let _ = writeln!(cmds, "  {p} dryrun{arg} off     start removing people");
+            }
+            let step2 = format!(
+                "  2. From {}, invite {} to each room and make it a moderator\n     \
+                 (it needs to kick and redact; to ban too if you turn bans on).\n",
+                a.admins[0], a.user,
+            );
+            (step2, cmds)
+        }
+    };
     format!(
-        "\nNext:\n  1. Start the bot.\n  2. From {}, invite {} to each room and make it a moderator\n     \
-         (it needs to kick and redact; to ban too if you turn bans on).\n  3. Join from a test account and watch it work{}.\n\
+        "\nNext:\n  1. Start the bot.\n{step2}  3. Join from a test account and watch it work{}.\n\
          \nCommands start with {p}; try these {place}:\n{cmds}",
-        a.admins[0],
-        a.user,
         if a.dry_run { " (dry run: it only logs)" } else { "" },
     )
 }
@@ -360,11 +378,11 @@ async fn ask_rooms<R: BufRead, W: Write>(client: &Client, io: &mut Io<R, W>) -> 
     let mut rooms: Vec<SetupRoom> = Vec::new();
     while rooms.len() < MAX_ROOMS {
         let q = if rooms.is_empty() {
-            "Room to watch (alias like #room:example.org, or ID like !abc:example.org)"
+            "Room to watch (alias like #room:example.org, ID like !abc:example.org, or empty to skip)"
         } else {
             "Another room (empty to finish)"
         };
-        let a = if rooms.is_empty() { io.ask(q, None)? } else { io.ask_opt(q)? };
+        let a = io.ask_opt(q)?;
         if a.is_empty() {
             break;
         }
@@ -378,6 +396,11 @@ async fn ask_rooms<R: BufRead, W: Write>(client: &Client, io: &mut Io<R, W>) -> 
             Err(e) => io.say(&e)?,
         }
     }
+    if rooms.len() == MAX_ROOMS {
+        io.say(&format!(
+            "Reached the setup limit of {MAX_ROOMS} rooms (add more in config.toml or with .hallpass watch)."
+        ))?;
+    }
     Ok(rooms)
 }
 
@@ -387,7 +410,9 @@ async fn ask_log_room<R: BufRead, W: Write>(
     io: &mut Io<R, W>,
 ) -> anyhow::Result<Option<OwnedRoomId>> {
     loop {
-        let a = io.ask_opt("Room for the bot's log of joins, passes and removals (optional, empty to skip)")?;
+        let a = io.ask_opt(
+            "Admin/log room for logs and bot commands (sets both log_room and control_room with admin_room_only = true; empty to skip)",
+        )?;
         if a.is_empty() {
             return Ok(None);
         }
@@ -479,6 +504,13 @@ fn write_config<R: BufRead, W: Write>(path: &Path, a: &Answers, io: &mut Io<R, W
 /// Run the wizard. `config_path` is where the config is (or will be) written.
 pub async fn run<R: BufRead, W: Write>(config_path: &Path, io: &mut Io<R, W>) -> anyhow::Result<()> {
     io.say("matrix-hallpass setup\n")?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self")?) == 0 {
+        io.say(
+            "Warning: running setup as root writes 0600 root-owned files; \
+             if using systemd DynamicUser=yes, run setup as a regular user or use the StateDirectory path.",
+        )?;
+    }
     let existing = load_existing(config_path, io)?;
     let keep = match &existing {
         Some(c) => match ask_existing(config_path, c, io)? {
@@ -495,6 +527,12 @@ pub async fn run<R: BufRead, W: Write>(config_path: &Path, io: &mut Io<R, W>) ->
     let _lock = secrets::lock_state(&state)?;
     let paths = Paths::new(&state);
     io.say(&format!("State directory: {}", state.display()))?;
+    if std::env::var_os("STATE_DIRECTORY").is_none() && state == Path::new("data") {
+        io.say(
+            "Note: state_dir is relative (./data). Start the bot from the same working directory, \
+             or set [bot] state_dir to an absolute path in config.toml.",
+        )?;
+    }
 
     let (homeserver, user) = ask_account(kept.as_ref(), io).await?;
 
@@ -735,6 +773,18 @@ mod tests {
         }
         let steps = next_steps(&Answers { rooms: vec![answers().rooms[1].clone()], ..answers() });
         assert!(steps.contains(".hallpass timeout 15m") && !steps.contains("dryrun"), "{steps}");
+    }
+
+    #[test]
+    fn next_steps_handles_zero_rooms() {
+        let with_log = next_steps(&Answers { rooms: vec![], ..answers() });
+        assert!(with_log.contains("in the control room !log:example.org"), "{with_log}");
+        assert!(with_log.contains(".hallpass watch #room:example.org"), "{with_log}");
+        assert!(with_log.contains("@you:example.org"), "{with_log}");
+
+        let no_log = next_steps(&Answers { rooms: vec![], log_room: None, ..answers() });
+        assert!(no_log.contains("in a DM with the bot"), "{no_log}");
+        assert!(no_log.contains(".hallpass watch #room:example.org"), "{no_log}");
     }
 
     #[test]

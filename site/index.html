@@ -6,40 +6,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>matrix-hallpass</title>
 <meta name="description" content="A Matrix bot that kicks people who join a room and do not answer a short check in time.">
-<style>
-:root { --bg: #fff; --fg: #222; --muted: #666; --line: #ddd; --code: #f4f4f2; --link: #0b5fa5; }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #161719; --fg: #ddd; --muted: #999; --line: #333; --code: #222326; --link: #7ab4ea; }
-}
-body {
-  margin: 0; background: var(--bg); color: var(--fg);
-  font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-}
-main { max-width: 720px; margin: 0 auto; padding: 40px 20px 60px; }
-h1 { font-size: 2rem; margin: 0; }
-h2 { font-size: 1.2rem; margin: 40px 0 8px; }
-a { color: var(--link); }
-nav { margin: 8px 0 0; color: var(--muted); }
-nav a { margin-right: 14px; }
-code, pre { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.88em; }
-code { background: var(--code); padding: 1px 4px; border-radius: 3px; }
-pre { background: var(--code); padding: 12px 14px; border-radius: 4px; overflow-x: auto; line-height: 1.45; }
-pre code { background: none; padding: 0; }
-table { border-collapse: collapse; width: 100%; }
-th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-th { font-weight: 600; }
-ul, ol { padding-left: 1.3em; }
-li { margin: 4px 0; }
-footer { margin-top: 48px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.9rem; }
-</style>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
 <main>
 
 <h1>matrix-hallpass</h1>
 <nav>
+  <a href="index.html" aria-current="page">Overview</a>
+  <a href="install.html">Install (Sysadmins)</a>
+  <a href="admins.html">Rooms &amp; Spaces</a>
+  <a href="moderators.html">Moderators</a>
+  <a href="how-it-works.html">How It Works</a>
   <a href="https://github.com/ceearrbee/matrix-hallpass">Source</a>
-  <a href="https://github.com/ceearrbee/matrix-hallpass/tree/HEAD/docs">Docs</a>
   <a href="https://github.com/ceearrbee/matrix-hallpass/releases">Releases</a>
 </nav>
 
@@ -49,11 +28,40 @@ footer { margin-top: 48px; padding-top: 12px; border-top: 1px solid var(--line);
 code. If nothing arrives before the timeout, it kicks them. With <code>ban_after</code> set, an
 account kicked that many times within <code>ban_window</code> is banned on the last one.</p>
 
+<h2>Choose your guide</h2>
+<div class="cards">
+  <div class="card">
+    <h3>Host sysadmins</h3>
+    <p>Podman Quadlet and systemd units, secret handling, Synapse rate limits and exit codes.</p>
+    <a href="install.html">Install &amp; run</a>
+  </div>
+  <div class="card">
+    <h3>Room &amp; Space admins</h3>
+    <p>Check modes, room presets, required power levels and how Spaces are handled.</p>
+    <a href="admins.html">Room &amp; Space guide</a>
+  </div>
+  <div class="card">
+    <h3>Moderators</h3>
+    <p>Everyday commands to pass waiting joiners, pause checks or manage allowlists.</p>
+    <a href="moderators.html">Moderator cheat sheet</a>
+  </div>
+  <div class="card">
+    <h3>How it works</h3>
+    <p>What joiners see, E2EE behavior by mode, raid caps and data retention.</p>
+    <a href="how-it-works.html">Read the details</a>
+  </div>
+</div>
+
 <h2>Example</h2>
 <pre><code>* @newuser:example.org joined the room
-hallpass   @newuser:example.org: welcome! To stay, send the code 4KX9QF within 5 minutes.
-newuser    4KX9QF</code></pre>
-<p>hallpass deletes its notice. newuser is not asked again in this room.</p>
+hallpass   @newuser:example.org: welcome! To stay, send the code 4KX9QF within 5m.
+newuser    4KX9QF
+* hallpass deletes its notice; @newuser:example.org is not asked again in this room.
+
+* @spammer:example.org joined the room
+hallpass   @spammer:example.org: welcome! To stay, send the code 9M2PTV within 5m.
+* 5m passes (or a moderator runs .hallpass pass lobby @friend:example.org to let a friend in early)
+* hallpass kicks @spammer:example.org ("Did not complete the room check in time")</code></pre>
 
 <h2>Configuration</h2>
 <pre><code>[[room]]
@@ -61,34 +69,23 @@ id = "!abcdefg:example.org"
 name = "lobby"
 mode = "code"          # any | count | phrase | code
 timeout = "5m"         # 10s to 7d
-max_attempts = 3       # wrong codes before a kick
+max_attempts = 3       # wrong answers before removal (kick or ban)
 ban_after = 3          # third kick in 24h is a ban</code></pre>
 <table>
   <tr><th>Mode</th><th>Passes on</th></tr>
   <tr><td><code>any</code></td><td>any message or sticker</td></tr>
   <tr><td><code>count</code></td><td>N messages (default 3)</td></tr>
-  <tr><td><code>phrase</code></td><td>a fixed text; case, spacing and end punctuation are ignored</td></tr>
+  <tr><td><code>phrase</code></td><td>a fixed text; case, spacing, quotes and end punctuation are ignored</td></tr>
   <tr><td><code>code</code></td><td>a random 6-character code, different for each user</td></tr>
 </table>
 <p>Every key is listed in <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/configuration.org">docs/configuration.org</a>.</p>
 
-<h2>Commands</h2>
-<pre><code>.hallpass pending lobby
-.hallpass pass lobby @alice:example.org
-.hallpass timeout lobby 15m
-.hallpass stats lobby</code></pre>
-<p>Moderators at power level 50 or higher can use these in the room itself or in a separate control
-room. See <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/commands.org">docs/commands.org</a>.</p>
-
 <h2>Notes</h2>
 <ul>
-  <li>Works in encrypted rooms. An event hallpass can't decrypt counts as a message.</li>
-  <li>Skips admins, anyone with a power level above <code>exempt_power_above</code>, users and
-      servers in <code>allow_users</code> / <code>allow_servers</code>, and anyone who passed before.</li>
-  <li>Raids: past <code>max_pending_per_room</code> (5000) waiting users, new joiners are kicked
-      with no notice and the log room gets one alert.</li>
-  <li>After a crash hallpass re-reads events from its last saved sync position before it kicks
-      anyone. Leaving and rejoining keeps the original deadline.</li>
+  <li>Works in encrypted rooms. In <code>any</code> and <code>count</code> modes, undecryptable events count as activity; in <code>phrase</code> and <code>code</code> modes, the bot re-requests keys before timing out.</li>
+  <li>Skips admins, anyone with a power level above <code>exempt_power_above</code>, users and servers in <code>allow_users</code> / <code>allow_servers</code> and anyone who passed before.</li>
+  <li>Raids: past <code>max_pending_per_room</code> (5000) waiting users, new joiners are kicked with no notice and the log room gets one alert.</li>
+  <li>After a crash hallpass re-reads events from its last saved sync position before it kicks anyone. Leaving and rejoining keeps the original deadline.</li>
   <li><code>dry_run = true</code> logs kicks without making them. The setup wizard turns it on.</li>
 </ul>
 
@@ -97,15 +94,13 @@ room. See <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/c
 has only been tested on Synapse, and the bot account needs password login; OIDC or MAS-only
 accounts don't work.</p>
 
-<h2>Install</h2>
+<h2>Quick install</h2>
 <pre><code>podman run -it --rm -v matrix-hallpass-data:/data:Z \
-  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc1 setup</code></pre>
-<p>The wizard logs in, sets up cross-signing and writes the config. Run the bot with the Quadlet or
-systemd unit in <code>deploy/</code>, invite it to each room and give it kick and redact power.
-<a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/install.org">docs/install.org</a> has the rest: rate limits, secrets, exit codes.</p>
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc2 setup</code></pre>
+<p>Invite the bot from an account in <code>bot.admins</code>, give it kick, redact and (if using bans) ban power, and disable its Synapse rate limits. See <a href="install.html">Install (Sysadmins)</a> for Quadlet edits, systemd units, secrets and exit codes.</p>
 
 <footer>
-  matrix-hallpass 0.1.1-rc1 ·
+  matrix-hallpass 0.1.1-rc2 ·
   <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
 </footer>
 

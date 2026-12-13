@@ -5,7 +5,7 @@
 #[allow(clippy::wildcard_imports)] // part of the engine; shares its imports and types
 use super::*;
 
-pub(super) fn format_policy_lines(header: &str, p: &Policy, o: &PolicyLayer) -> String {
+pub(super) fn format_policy_lines(header: &str, p: &Policy, o: &PolicyLayer, global_dry: bool) -> String {
     let mark = |set: bool| if set { " *" } else { "" };
     let list = |v: &mut Vec<String>| {
         v.sort();
@@ -49,7 +49,12 @@ pub(super) fn format_policy_lines(header: &str, p: &Policy, o: &PolicyLayer) -> 
         format!("exempt_invited = {}{}", p.exempt_invited, mark(o.exempt_invited.is_some())),
         format!("allow_users = {}{}", list(&mut users), mark(o.allow_users.is_some())),
         format!("allow_servers = {}{}", list(&mut servers), mark(o.allow_servers.is_some())),
-        format!("dry_run = {}{}", p.dry_run, mark(o.dry_run.is_some())),
+        format!(
+            "dry_run = {}{}{}",
+            p.dry_run,
+            if !p.dry_run && global_dry { " (overridden by global dry_run)" } else { "" },
+            mark(o.dry_run.is_some())
+        ),
         format!("nick = {}{}", p.nick.as_deref().unwrap_or("(not set)"), mark(o.nick.is_some())),
     ];
     format!("{header}\n{}", lines.join("\n"))

@@ -1,0 +1,105 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+:root {
+  --bg: #fff;
+  --fg: #222;
+  --muted: #666;
+  --line: #ddd;
+  --code: #f4f4f2;
+  --link: #0b5fa5;
+  --card: #fafaf8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161719;
+    --fg: #ddd;
+    --muted: #999;
+    --line: #333;
+    --code: #222326;
+    --link: #7ab4ea;
+    --card: #1c1d20;
+  }
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main {
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 40px 20px 60px;
+}
+h1 { font-size: 2rem; margin: 0; }
+h2 { font-size: 1.25rem; margin: 36px 0 10px; }
+h3 { font-size: 1.05rem; margin: 24px 0 8px; }
+a { color: var(--link); }
+nav {
+  margin: 10px 0 24px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+nav a { text-decoration: none; }
+nav a:hover { text-decoration: underline; }
+nav a[aria-current="page"] { font-weight: 600; color: var(--fg); text-decoration: underline; }
+code, pre { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.88em; }
+code { background: var(--code); padding: 1px 4px; border-radius: 3px; }
+pre {
+  background: var(--code);
+  padding: 12px 14px;
+  border-radius: 4px;
+  overflow-x: auto;
+  line-height: 1.45;
+}
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; margin: 12px 0; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 600; }
+ul, ol { padding-left: 1.3em; }
+li { margin: 4px 0; }
+.muted { color: var(--muted); }
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+  margin: 18px 0;
+}
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 14px 16px;
+}
+.card h3 { margin: 0 0 6px; font-size: 1.02rem; }
+.card p { margin: 0 0 8px; font-size: 0.95rem; }
+.callout {
+  background: var(--card);
+  border-left: 3px solid var(--link);
+  padding: 10px 14px;
+  margin: 16px 0;
+  border-radius: 0 4px 4px 0;
+}
+details {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px 14px;
+  margin: 12px 0;
+  background: var(--card);
+}
+summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+details[open] summary {
+  margin-bottom: 10px;
+}
+footer {
+  margin-top: 48px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 0.9rem;
+}

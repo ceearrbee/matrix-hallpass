@@ -15,6 +15,7 @@ mod secrets;
 mod setup;
 mod store;
 mod sync;
+
 #[cfg(test)]
 mod testutil;
 mod text;
@@ -32,15 +33,16 @@ use tracing_subscriber::EnvFilter;
 use crate::config::{Config, LogFormat};
 
 const USAGE: &str = "\
-usage: matrix-hallpass [setup] [--config PATH] [--check-config] [--dry-run]
+usage: matrix-hallpass [setup] [--config PATH] [--check-config] [--dry-run] [--version] [-h|--help]
 
   setup            log in interactively, set up encryption and write the config;
                    run it again to log in with a new device
   --config PATH    config file (default: /etc/matrix-hallpass/config.toml if it
                    exists, else config.toml in $STATE_DIRECTORY or ./data)
-  --check-config   validate the config and read the secrets, then exit
+  --check-config   validate the config, state dir and secrets, then exit
   --dry-run        log actions without kicking or banning users
-  --version        print the version";
+  --version        print the version and build information
+  -h, --help       print this help";
 
 /// Exit code after a failed database write or a network or server failure in encryption
 /// setup: systemd restarts the bot, which replays from the last saved sync token.
@@ -80,7 +82,7 @@ where
             Some("--check-config") => out.check = true,
             Some("--dry-run") => out.dry_run = true,
             Some("--version") => {
-                println!("matrix-hallpass {}", env!("CARGO_PKG_VERSION"));
+                println!("{}", commands::version_line());
                 std::process::exit(0);
             }
             Some("--help" | "-h") => {
@@ -92,6 +94,9 @@ where
     }
     if out.setup && out.check {
         return Err(format!("setup and --check-config do not go together\n{USAGE}"));
+    }
+    if out.setup && out.dry_run {
+        return Err(format!("setup and --dry-run do not go together\n{USAGE}"));
     }
     if out.config.as_os_str().is_empty() {
         out.config = config::default_config_path();
@@ -178,18 +183,27 @@ fn main() -> ExitCode {
     cfg.log_warnings();
     let state = cfg.state_dir();
     let paths = matrix::Paths::new(&state);
-    if let Err(e) = matrix::check_secrets(&cfg, &paths) {
-        let hint = if std::env::var_os("CREDENTIALS_DIRECTORY").is_none() && args.check {
-            " (systemd credentials are only visible inside the unit; run the check there)"
-        } else {
-            ""
-        };
-        tracing::error!("{e:#}{hint}");
-        return ExitCode::from(EXIT_CONFIG);
-    }
     if args.check {
-        println!("config OK: {} watched room(s); secrets readable", cfg.rooms.len());
+        if let Err(e) = matrix::check_secrets(&cfg, &paths) {
+            let hint = if std::env::var_os("CREDENTIALS_DIRECTORY").is_none() {
+                " (systemd credentials are only visible inside the unit; run the check there)"
+            } else {
+                ""
+            };
+            eprintln!("secrets: {e:#}{hint}");
+            return ExitCode::from(EXIT_CONFIG);
+        }
+        if let Err(e) = check_state_dir(&state) {
+            eprintln!("state_dir {}: {e}", state.display());
+            return ExitCode::from(EXIT_CONFIG);
+        }
+        let db_note = if state.join("state.db").exists() { "; state.db present" } else { "" };
+        println!("config OK: {} watched room(s); secrets readable{db_note}", cfg.rooms.len());
         return ExitCode::SUCCESS;
+    }
+    if let Err(e) = matrix::check_secrets(&cfg, &paths) {
+        tracing::error!("{e:#}");
+        return ExitCode::from(EXIT_CONFIG);
     }
     // One instance per state directory: two would both kick and notify, and fight
     // over the session's refresh token. Held until the process exits.
@@ -390,6 +404,35 @@ async fn run(
     Ok(ExitCode::from(exit.load(Ordering::SeqCst)))
 }
 
+/// Verify `state_dir` is a directory (or its nearest existing ancestor is writable) without creating files.
+fn check_state_dir(state: &std::path::Path) -> Result<(), String> {
+    if state.exists() {
+        let meta = std::fs::metadata(state).map_err(|e| e.to_string())?;
+        if !meta.is_dir() {
+            return Err("exists and is not a directory".to_owned());
+        }
+        if meta.permissions().readonly() {
+            return Err("directory is read-only".to_owned());
+        }
+        return Ok(());
+    }
+    let mut cur = state.parent();
+    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty()) {
+        if p.exists() {
+            let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
+            if !meta.is_dir() {
+                return Err(format!("ancestor {} is not a directory", p.display()));
+            }
+            if meta.permissions().readonly() {
+                return Err(format!("ancestor {} is read-only", p.display()));
+            }
+            return Ok(());
+        }
+        cur = p.parent();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +448,7 @@ mod tests {
             ("docs/install.org", include_str!("../docs/install.org")),
             ("deploy/matrix-hallpass.container", include_str!("../deploy/matrix-hallpass.container")),
             ("site/index.html", include_str!("../site/index.html")),
+            ("site/install.html", include_str!("../site/install.html")),
         ] {
             let tags: Vec<&str> =
                 text.match_indices("ghcr.io/ceearrbee/matrix-hallpass:").map(|(i, _)| &text[i..]).collect();
@@ -418,8 +462,33 @@ mod tests {
                 );
             }
         }
-        let site = include_str!("../site/index.html");
-        assert!(site.contains(&format!("matrix-hallpass {v} ·")), "site/index.html footer version");
+        let hub_image = format!("docker.io/ceearrbee/matrix-hallpass:{v}");
+        for (name, text) in
+            [("README.org", include_str!("../README.org")), ("docs/install.org", include_str!("../docs/install.org"))]
+        {
+            let tags: Vec<&str> =
+                text.match_indices("docker.io/ceearrbee/matrix-hallpass:").map(|(i, _)| &text[i..]).collect();
+            assert!(!tags.is_empty(), "{name} names no Docker Hub image");
+            for t in tags {
+                assert!(
+                    t.starts_with(&hub_image)
+                        && !t[hub_image.len()..]
+                            .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-'),
+                    "{name}: {}",
+                    t.lines().next().unwrap_or("")
+                );
+            }
+        }
+        let footer = format!("matrix-hallpass {v} ·");
+        for (name, site) in [
+            ("site/index.html", include_str!("../site/index.html")),
+            ("site/install.html", include_str!("../site/install.html")),
+            ("site/admins.html", include_str!("../site/admins.html")),
+            ("site/moderators.html", include_str!("../site/moderators.html")),
+            ("site/how-it-works.html", include_str!("../site/how-it-works.html")),
+        ] {
+            assert!(site.contains(&footer), "{name} footer version");
+        }
         let containerfile = include_str!("../deploy/Containerfile");
         assert!(containerfile.contains(&format!("ARG VERSION={v}\n")), "deploy/Containerfile ARG VERSION");
     }
@@ -439,5 +508,11 @@ mod tests {
 
         let err2 = parse_args(["--check-config", "setup"]).unwrap_err();
         assert!(err2.starts_with("setup and --check-config do not go together"));
+    }
+
+    #[test]
+    fn args_rejects_setup_with_dry_run() {
+        assert!(parse_args(["setup", "--dry-run"]).is_err());
+        assert!(parse_args(["--dry-run", "setup"]).is_err());
     }
 }

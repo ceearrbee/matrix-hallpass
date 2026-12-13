@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install (Sysadmins) - matrix-hallpass</title>
+<meta name="description" content="Deploy matrix-hallpass with Podman Quadlet or systemd, configure secrets and troubleshoot exit codes.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+
+<h1>Install &amp; run</h1>
+<nav>
+  <a href="index.html">Overview</a>
+  <a href="install.html" aria-current="page">Install (Sysadmins)</a>
+  <a href="admins.html">Rooms &amp; Spaces</a>
+  <a href="moderators.html">Moderators</a>
+  <a href="how-it-works.html">How It Works</a>
+  <a href="https://github.com/ceearrbee/matrix-hallpass">Source</a>
+  <a href="https://github.com/ceearrbee/matrix-hallpass/releases">Releases</a>
+</nav>
+
+<h2>1. Host prerequisites</h2>
+<ol>
+  <li>Create a Matrix account for the bot with password login enabled (<code>/login</code>; OIDC/MAS-only accounts do not work).</li>
+  <li>Turn off rate limits for the bot account on Synapse so kicks do not stall in a raid:
+<pre><code>curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"messages_per_second": 0, "burst_count": 0}' \
+  "https://matrix.example.org/_synapse/admin/v1/users/@hallpass:example.org/override_ratelimit"</code></pre>
+  </li>
+  <li>In each watched room, grant the bot kick, redact and (if using <code>ban_after</code> or <code>.hallpass ban</code>) ban power, and invite it from an account listed in <code>bot.admins</code>.</li>
+</ol>
+
+<h2>2. Choose a deployment path</h2>
+
+<details open>
+  <summary>Path A: Podman Quadlet with setup wizard</summary>
+  <p>Run the interactive wizard once to log in, set up cross-signing and write <code>/data/config.toml</code>:</p>
+<pre><code>podman run -it --rm -v matrix-hallpass-data:/data:Z \
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc2 setup</code></pre>
+  <p>Copy <code>deploy/matrix-hallpass.container</code> to <code>~/.config/containers/systemd/</code> and make these 3 edits so it uses <code>/data/config.toml</code>:</p>
+  <ul>
+    <li>Remove or comment out <code>Secret=hallpass_password,...</code></li>
+    <li>Remove or comment out <code>Volume=%h/.config/matrix-hallpass/config.toml:...</code></li>
+    <li>Change <code>Exec=--config /etc/matrix-hallpass/config.toml</code> to <code>Exec=--config /data/config.toml</code></li>
+  </ul>
+<pre><code>systemctl --user daemon-reload
+systemctl --user enable --now matrix-hallpass
+journalctl --user -u matrix-hallpass -f</code></pre>
+  <p class="muted">On a VPS, run <code>loginctl enable-linger $USER</code> so the rootless service stays up after logout.</p>
+</details>
+
+<details>
+  <summary>Path B: Podman Quadlet headless (with podman secrets)</summary>
+  <p>Place your config at <code>~/.config/matrix-hallpass/config.toml</code> and create secrets:</p>
+<pre><code>podman secret create hallpass_password ./password
+# optional:
+podman secret create hallpass_store_passphrase ./store_passphrase
+# only if account already has cross-signing:
+podman secret create hallpass_recovery_key ./recovery_key</code></pre>
+  <p>Copy <code>deploy/matrix-hallpass.container</code> to <code>~/.config/containers/systemd/</code>, then start:</p>
+<pre><code>systemctl --user daemon-reload
+systemctl --user enable --now matrix-hallpass
+journalctl --user -u matrix-hallpass -f</code></pre>
+  <p>For a new account, copy <code>/data/recovery-key</code> offline and delete it after first start.</p>
+</details>
+
+<details>
+  <summary>Path C: systemd + release binary (do not run setup as root)</summary>
+  <div class="callout">
+    <strong>Warning:</strong> Do not run <code>matrix-hallpass setup</code> as root for the shipped systemd unit. It uses <code>DynamicUser=yes</code>, which cannot read root-owned <code>0600</code> files. Use <code>LoadCredential=</code> instead.
+  </div>
+<pre><code>install -m 0755 matrix-hallpass /usr/local/bin/
+install -d -m 0700 /etc/matrix-hallpass/credentials
+# create root-owned mode 0600 /etc/matrix-hallpass/credentials/password
+install -m 0644 config.example.toml /etc/matrix-hallpass/config.toml   # edit homeserver, user_id, admins, [[room]]
+install -m 0644 deploy/matrix-hallpass.service /etc/systemd/system/   # uncomment LoadCredential=password for first login
+systemctl daemon-reload &amp;&amp; systemctl enable --now matrix-hallpass</code></pre>
+</details>
+
+<h2>3. Reloading, upgrading &amp; rolling back</h2>
+<ul>
+  <li><strong>Validate config:</strong> <code>matrix-hallpass --config PATH --check-config</code> (or inside a container: <code>podman exec systemd-matrix-hallpass /usr/local/bin/matrix-hallpass --config /data/config.toml --check-config</code>).</li>
+  <li><strong>Live reload (SIGHUP):</strong> <code>systemctl reload matrix-hallpass</code> (or <code>systemctl --user reload matrix-hallpass</code>). Reload errors and SQLite override conflicts are posted to <code>log_room</code>.</li>
+  <li><strong>Rollback:</strong> Before schema migrations, hallpass saves <code>state.db.pre-v&lt;N&gt;</code>. Stop the service, remove <code>state.db-wal</code> and <code>state.db-shm</code>, move <code>state.db.pre-v&lt;N&gt;</code> back to <code>state.db</code> and start the older build.</li>
+</ul>
+
+<h2>4. Exit codes &amp; troubleshooting</h2>
+<table>
+  <tr><th>Code</th><th>Meaning</th><th>Systemd restarts?</th><th>Common fixes</th></tr>
+  <tr><td><code>0</code></td><td>Clean stop (SIGTERM/SIGINT)</td><td>No</td><td>-</td></tr>
+  <tr><td><code>1</code></td><td>Runtime, SQLite write or E2EE network error</td><td>Yes</td><td>Check disk space and homeserver reachability in <code>journalctl</code>.</td></tr>
+  <tr><td><code>2</code></td><td>Operator action needed</td><td>No</td><td>Bad config, wrong secret permissions (must be <code>0600</code>/<code>0400</code>), held <code>lock</code>, read-only DB, schema mismatch or wrong recovery key.</td></tr>
+  <tr><td><code>3</code></td><td>Revoked token or locked/deactivated account</td><td>No</td><td>Re-run <code>setup</code> (or remove <code>session.json</code> and provide <code>password</code> + <code>recovery_key</code>).</td></tr>
+</table>
+
+<p>Full details in <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/install.org">docs/install.org</a> and <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/configuration.org">docs/configuration.org</a>.</p>
+
+<footer>
+  matrix-hallpass 0.1.1-rc2 ·
+  <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
+</footer>
+
+</main>
+</body>
+</html>

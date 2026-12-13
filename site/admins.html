@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rooms &amp; Spaces - matrix-hallpass</title>
+<meta name="description" content="Configure check modes, power levels, dry-run testing and Matrix Spaces for matrix-hallpass.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+
+<h1>Rooms &amp; Spaces</h1>
+<nav>
+  <a href="index.html">Overview</a>
+  <a href="install.html">Install (Sysadmins)</a>
+  <a href="admins.html" aria-current="page">Rooms &amp; Spaces</a>
+  <a href="moderators.html">Moderators</a>
+  <a href="how-it-works.html">How It Works</a>
+  <a href="https://github.com/ceearrbee/matrix-hallpass">Source</a>
+  <a href="https://github.com/ceearrbee/matrix-hallpass/releases">Releases</a>
+</nav>
+
+<h2>Choosing a check mode</h2>
+<table>
+  <tr><th>Mode</th><th>Passes when joiner sends</th><th>Friction</th><th>Notes</th></tr>
+  <tr><td><code>any</code></td><td>1 message or sticker</td><td>Lowest</td><td>Joins within 2s share 1 group notice; undecryptable E2EE events count.</td></tr>
+  <tr><td><code>count</code></td><td><code>count</code> messages or stickers</td><td>Low</td><td>Same group notice behavior; undecryptable E2EE events count.</td></tr>
+  <tr><td><code>phrase</code></td><td>Exact <code>phrase</code> (normalized)</td><td>Medium</td><td>Ignores case, spaces, quotes, end punctuation; extra words fail.</td></tr>
+  <tr><td><code>code</code></td><td>Random 6-char code</td><td>Higher</td><td>Code can appear inside a sentence; notices capped at 2 per 2s per room.</td></tr>
+</table>
+
+<h2>Copyable room presets</h2>
+
+<details open>
+  <summary>Public lobby (code + ban escalation)</summary>
+<pre><code>[[room]]
+id = "!lobby:example.org"
+name = "lobby"
+mode = "code"
+timeout = "5m"
+max_attempts = 3
+ban_after = 3
+ban_window = "24h"
+redact_challenge = true
+redact_replies = true</code></pre>
+</details>
+
+<details>
+  <summary>Low-friction community room (phrase + pass welcome)</summary>
+<pre><code>[[room]]
+id = "!chat:example.org"
+name = "chat"
+mode = "phrase"
+phrase = "I agree to the rules"
+timeout = "10m"
+pass_template = "Welcome, {user}!"</code></pre>
+</details>
+
+<details>
+  <summary>Invite-only or knock room</summary>
+<pre><code>[[room]]
+id = "!private:example.org"
+name = "private"
+mode = "any"
+timeout = "15m"
+exempt_invited = false   # check joiners even when invited by a moderator</code></pre>
+</details>
+
+<h2>Power levels &amp; invites</h2>
+<ul>
+  <li><strong>Invites:</strong> Only accounts in <code>bot.admins</code> can invite the bot to a room.</li>
+  <li><strong>Required room powers:</strong> Grant the bot <strong>kick</strong>, <strong>redact</strong> (for <code>redact_challenge</code>, <code>redact_replies</code> and <code>redact_on_removal</code>) and <strong>ban</strong> (if <code>ban_after &gt; 0</code> or moderators use <code>.hallpass ban</code>).</li>
+  <li><strong>Check powers anytime:</strong> Run <code>.hallpass status</code> or <code>.hallpass rooms</code>; missing powers show the required level (e.g. <code>ban NO (have 50, need 75)</code>).</li>
+</ul>
+
+<h2>Testing with dry run</h2>
+<ol>
+  <li>Start with <code>dry_run = true</code> (the setup wizard enables this per room).</li>
+  <li>Watch <code>log_room</code> for <code>[Watching (dry run)]</code> and <code>[Would kick]</code> lines.</li>
+  <li>Run <code>.hallpass preview [room] message</code> to inspect rendered notices before turning off dry-run.</li>
+  <li>When ready, run <code>.hallpass dryrun [room] off</code>. Waiting joiners who never saw a notice receive a fresh full timeout and notice.</li>
+</ol>
+
+<h2>Matrix Spaces</h2>
+<div class="callout">
+  hallpass watches individual rooms, not Spaces. Adding a Space room ID does not protect its child rooms.
+</div>
+<ul>
+  <li>Add each child room via <code>[[room]]</code> in <code>config.toml</code> or <code>.hallpass watch #room:server [name]</code> (bot admins, up to 100 rooms).</li>
+  <li>Space-gated rooms (<code>join_rule = "restricted"</code>) are <strong>not</strong> treated as invite-only: users joining through Space membership are checked as normal, while direct moderator invites still follow <code>exempt_invited</code>.</li>
+</ul>
+
+<p>Full key reference: <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/configuration.org">docs/configuration.org</a>.</p>
+
+<footer>
+  matrix-hallpass 0.1.1-rc2 ·
+  <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
+</footer>
+
+</main>
+</body>
+</html>

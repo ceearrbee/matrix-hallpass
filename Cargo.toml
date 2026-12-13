@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 [package]
 name = "matrix-hallpass"
-version = "0.1.1-rc1"
+version = "0.1.1-rc2"
 edition = "2024"
 rust-version = "1.96"
 license = "AGPL-3.0-or-later"

@@ -23,8 +23,14 @@ jobs:
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          hub="docker.io/${DOCKERHUB_USERNAME,,}/matrix-hallpass"
+          v="${TAG#v}"
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           # Copies the manifest on the registry, so :latest has the same digest.
-          docker buildx imagetools create -t "$repo:latest" "$repo:${TAG#v}"
+          docker buildx imagetools create -t "$repo:latest" "$repo:$v"
+          echo "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          docker buildx imagetools create -t "$hub:latest" "$hub:$v"

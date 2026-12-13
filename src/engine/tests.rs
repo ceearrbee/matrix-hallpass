@@ -6086,3 +6086,59 @@ async fn timed_toggle_of_unwatched_room_is_stored() {
     let stored = t.e.store.overrides(&room()).unwrap();
     assert_eq!(stored.and_then(|l| l.enabled), None, "the stored disable is gone");
 }
+
+#[tokio::test]
+async fn config_bot_is_refused_in_watched_room() {
+    let mut t = T::new("");
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass config bot")]).await;
+    let n = notices(&t.take());
+    assert_eq!(n.len(), 1);
+    assert!(n[0].1.contains("control room") || n[0].1.contains("direct message"), "{n:?}");
+}
+
+#[tokio::test]
+async fn dry_run_config_and_off_warn_when_global_dry_run_is_active() {
+    let mut c = config("");
+    c.bot.dry_run = true;
+    let mut t = T::with_config(c);
+    let cfg_reply = ask(&mut t, "$c1", "config").await;
+    assert!(cfg_reply.contains("dry_run = false (overridden by global dry_run)"), "{cfg_reply}");
+    let set_reply = ask(&mut t, "$c2", "dryrun off").await;
+    assert!(set_reply.contains("global dry_run is on"), "{set_reply}");
+}
+
+#[tokio::test]
+async fn max_attempts_kick_uses_wrong_answers_reason() {
+    let mut t = T::new("mode = \"code\"\nmax_attempts = 2");
+    t.feed(vec![join("@u:x", "$j", None)]).await;
+    t.feed(vec![text("@u:x", "$a1", "x"), text("@u:x", "$a2", "y")]).await;
+    t.after(1);
+    let reasons: Vec<String> = t
+        .take()
+        .into_iter()
+        .filter_map(|r| if let Request::Remove { reason, .. } = r { Some(reason) } else { None })
+        .collect();
+    assert_eq!(reasons, vec!["Too many wrong answers".to_owned()]);
+}
+
+#[tokio::test]
+async fn incremental_allow_users_and_exemptions_summary() {
+    let mut t = T::new("allow_users = [\"@a:x\"]\nexempt_power_above = 50");
+    let r = ask(&mut t, "$c1", "set allow_users +@b:x").await;
+    assert!(r.contains("@a:x") && r.contains("@b:x"), "{r}");
+    let r = ask(&mut t, "$c2", "set allow_users -@a:x").await;
+    assert!(!r.contains("@a:x") && r.contains("@b:x"), "{r}");
+    let r = ask(&mut t, "$c3", "exemptions").await;
+    assert!(r.contains("allow_users: 1") && r.contains("exempt_power_above: 50"), "{r}");
+}
+
+#[tokio::test]
+async fn reload_removing_explicit_default_enabled_true_keeps_timed_toggle() {
+    let mut c = config("");
+    c.defaults.enabled = Some(true);
+    let mut t = T::with_config(c);
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass disable 1h")]).await;
+    assert_eq!(t.e.toggles.len(), 1);
+    t.e.reload_config(config("")).await.unwrap();
+    assert_eq!(t.e.toggles.len(), 1, "effective enabled stayed true so the toggle stays");
+}

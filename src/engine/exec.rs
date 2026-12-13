@@ -540,11 +540,10 @@ impl Engine {
         };
         let shown = self.room_display(&room);
         let from_command = self.cfg.room(&room).is_some_and(|c| c.from_command);
-        // A row the file shadows goes too, so it cannot bring the room back later.
-        self.write_cmd(|s| s.remove_watched(&room))?;
         if !from_command {
             return Err(format!("{shown} is in the config file; remove its [[room]] there and reload"));
         }
+        self.write_cmd(|s| s.remove_watched(&room))?;
         let pending = self.pending_count(Some(&room));
         self.drop_room(&room);
         let mut cfg = (*self.cfg).clone();
@@ -637,16 +636,40 @@ impl Engine {
     }
 
     fn cmd_exemptions(&mut self, room: &RoomId) -> Result<Reply, String> {
-        let list = match self.store.list_exempt(room, 50) {
-            Ok(l) => l,
-            Err(e) => {
-                self.record_db_err(&e);
-                return Err(DB_FAILED.to_owned());
-            }
+        let mut list = self.read_cmd(self.store.list_exempt(room, 51))?;
+        let total = self.read_cmd(self.store.count_exempt(room))?;
+        let has_more = list.len() > 50;
+        list.truncate(50);
+        let more = total.saturating_sub(u64::try_from(list.len()).unwrap_or(u64::MAX));
+        let policy = self.policy(room);
+        let mut extras = Vec::new();
+        if !policy.allow_users.is_empty() {
+            extras.push(format!("allow_users: {}", policy.allow_users.len()));
+        }
+        if !policy.allow_servers.is_empty() {
+            extras.push(format!("allow_servers: {}", policy.allow_servers.len()));
+        }
+        if policy.exempt_power_above > 0 {
+            extras.push(format!("exempt_power_above: {}", policy.exempt_power_above));
+        }
+        let extra_note =
+            if extras.is_empty() { String::new() } else { format!("\nconfig exemptions: {}", extras.join(", ")) };
+        let plain = if list.is_empty() {
+            format!("no manual exemptions{extra_note}")
+        } else if has_more || more > 0 {
+            format!("{}\n… and {more} more{extra_note}", list.join("\n"))
+        } else {
+            format!("{}{extra_note}", list.join("\n"))
         };
-        let plain = if list.is_empty() { "no manual exemptions".into() } else { list.join("\n") };
         let html = if list.is_empty() {
-            "<i>no manual exemptions</i>".to_owned()
+            format!(
+                "<i>no manual exemptions</i>{}",
+                if extras.is_empty() {
+                    String::new()
+                } else {
+                    format!("<br>config exemptions: {}", crate::audit::html_escape(&extras.join(", ")))
+                }
+            )
         } else {
             let mut h = format!(
                 "<b>Manual exemptions in <code>{}</code>:</b><br>\n<ul>\n",
@@ -656,6 +679,12 @@ impl Engine {
                 let _ = writeln!(h, "<li><code>{}</code></li>", crate::audit::html_escape(u.as_str()));
             }
             h.push_str("</ul>");
+            if has_more || more > 0 {
+                let _ = write!(h, "<br><i>… and {more} more</i>");
+            }
+            if !extras.is_empty() {
+                let _ = write!(h, "<br>config exemptions: {}", crate::audit::html_escape(&extras.join(", ")));
+            }
             h
         };
         Ok(Reply::with_html(plain, html))
@@ -681,8 +710,13 @@ impl Engine {
 
     fn cmd_set(&mut self, actor: &UserId, room: &RoomId, pairs: &[(String, String)]) -> Result<Reply, String> {
         let mut layer = self.stored_layer(room)?;
+        let base = self.policy(room);
         for (key, value) in pairs {
-            commands::set(&mut layer, key, value)?;
+            if matches!(key.as_str(), "allow_users" | "allow_servers") && commands::is_incremental_list(value) {
+                commands::apply_incremental_list(&mut layer, &base, key, value)?;
+            } else {
+                commands::set(&mut layer, key, value)?;
+            }
         }
         let nick_before = self.policy(room).nick;
         self.apply_layer(room, layer)?;
@@ -699,7 +733,10 @@ impl Engine {
             shown.push(line);
         }
         let where_ = self.room_display(room);
-        let done = format!("{} in {where_}", shown.join(", "));
+        let mut done = format!("{} in {where_}", shown.join(", "));
+        if pairs.iter().any(|(k, _)| k == "dry_run") && !self.policy(room).dry_run && self.cfg.bot.dry_run {
+            done.push_str("; note: global dry_run is on, so this room stays in dry-run");
+        }
         let pending = self.pending_count(Some(room));
         Ok(Reply::plain(if pending == 0 {
             done
@@ -820,7 +857,8 @@ impl Engine {
         self.send_nick_change(room, nick_before);
         self.check_join_rule(room);
         self.audit_record(Level::Info, "setting reset", Some(room), Some(actor), key);
-        Ok(Reply::plain(format!("{key} reset to the config file value")))
+        let line = self.setting_line(room, key);
+        Ok(Reply::plain(format!("{line} (reset)")))
     }
 
     /// Turn checks in a room on or off now. Turning off works whatever else is stored; so
@@ -923,7 +961,7 @@ impl Engine {
         self.set_conf(room, RoomConf { policy, overrides: None });
         self.send_nick_change(room, nick_before);
         self.audit_record(Level::Info, "room reset", Some(room), Some(actor), "");
-        Ok(Reply::plain(format!("settings reset to defaults for {room}")))
+        Ok(Reply::plain(format!("settings reset to config/defaults for {room}")))
     }
 
     /// A room's effective settings, or without a room the bot settings and the defaults.
@@ -941,26 +979,28 @@ impl Engine {
     }
 
     /// One line per watched room, and a first one for all rooms when none is named.
-    fn cmd_stats(&self, actor: &UserId, all: bool, target: Option<&RoomId>) -> Result<Reply, String> {
+    fn cmd_stats(&mut self, actor: &UserId, all: bool, target: Option<&RoomId>) -> Result<Reply, String> {
         if all {
             self.admin_only(actor, "view global stats")?;
         }
         let room_target = if all { None } else { target };
-        let line = |who: &str, room: Option<&RoomId>| -> Result<String, String> {
-            let counts = self.store.stats(room).map_err(|e| format!("database error: {e}"))?;
-            Ok(format_stats_line(who, self.pending_count(room), &counts))
-        };
         let mut lines = Vec::new();
         match room_target {
-            Some(room) => lines.push(line(room.as_str(), Some(room))?),
+            Some(room) => {
+                let counts = self.read_cmd(self.store.stats(Some(room)))?;
+                lines.push(format_stats_line(room.as_str(), self.pending_count(Some(room)), &counts));
+            }
             None => {
-                lines.push(line("all rooms", None)?);
-                for room in self.watched_rooms() {
-                    let who = match self.label(room) {
+                let counts = self.read_cmd(self.store.stats(None))?;
+                lines.push(format_stats_line("all rooms", self.pending_count(None), &counts));
+                let rooms: Vec<OwnedRoomId> = self.watched_rooms().into_iter().cloned().collect();
+                for room in rooms {
+                    let counts = self.read_cmd(self.store.stats(Some(&room)))?;
+                    let who = match self.label(&room) {
                         Some(label) => format!("{room} ({label})"),
                         None => room.to_string(),
                     };
-                    lines.push(line(&who, Some(room))?);
+                    lines.push(format_stats_line(&who, self.pending_count(Some(&room)), &counts));
                 }
             }
         }
@@ -996,7 +1036,6 @@ impl Engine {
         Ok(Reply::preformatted_blocks(&blocks, "\n\n"))
     }
 
-    /// One line of `rooms short`.
     fn room_line(&self, room: &RoomId) -> String {
         let label = self.label(room).map(|l| format!(" ({})", one_line(l, MAX_ROOM_TEXT))).unwrap_or_default();
         let policy = self.policy(room);
@@ -1050,11 +1089,21 @@ impl Engine {
     fn room_block(&mut self, room: &RoomId, now: i64) -> String {
         let policy = self.policy(room);
         let facts = self.room_facts(room);
+        let detail = self.rooms.get(room).and_then(|r| r.power_detail.as_ref());
         let powers = match self.rooms.get(room).and_then(|r| r.powers) {
             None => "unknown".to_owned(),
             Some(p) => match p.missing(&policy) {
                 m if m.is_empty() => "ok".to_owned(),
-                m => format!("missing {}", m.join(", ")),
+                m => {
+                    let parts: Vec<String> = m
+                        .into_iter()
+                        .map(|w| match detail {
+                            Some(d) => format!("{w} {}", d.note(w)),
+                            None => w.to_owned(),
+                        })
+                        .collect();
+                    format!("missing {}", parts.join(", "))
+                }
             },
         };
         let upgraded =
@@ -1133,10 +1182,17 @@ impl Engine {
     pub(super) fn room_status(&self, room: &RoomId) -> String {
         let policy = self.policy(room);
         let pending = self.pending_count(Some(room));
+        let detail = self.rooms.get(room).and_then(|r| r.power_detail.as_ref());
         let powers = self.rooms.get(room).and_then(|r| r.powers).map_or("unknown".to_owned(), |p| {
             let mut v = Vec::new();
             for (ok, name) in [(p.kick, "kick"), (p.ban, "ban"), (p.redact, "redact"), (p.send, "send")] {
-                v.push(format!("{name} {}", if ok { "yes" } else { "NO" }));
+                if ok {
+                    v.push(format!("{name} yes"));
+                } else if let Some(d) = detail {
+                    v.push(format!("{name} NO {}", d.note(name)));
+                } else {
+                    v.push(format!("{name} NO"));
+                }
             }
             v.join(", ")
         });
@@ -1155,7 +1211,12 @@ impl Engine {
 
     pub(super) fn describe(&self, room: &RoomId) -> String {
         let p = self.policy(room);
-        let text = format_policy_lines(&format!("{room} (* = changed by command)"), &p, &self.overrides_of(room));
+        let text = format_policy_lines(
+            &format!("{room} (* = changed by command)"),
+            &p,
+            &self.overrides_of(room),
+            self.cfg.bot.dry_run,
+        );
         let note = self.toggle_note(room);
         if note.is_empty() {
             return text;
@@ -1169,10 +1230,9 @@ impl Engine {
     pub(super) fn describe_defaults(&self) -> String {
         let mut p = Policy::default();
         p.apply(&self.cfg.defaults);
-        format_policy_lines("defaults (from the config file)", &p, &PolicyLayer::default())
+        format_policy_lines("defaults (from the config file)", &p, &PolicyLayer::default(), self.cfg.bot.dry_run)
     }
 
-    /// One line of `describe_bot`, `key = value`.
     fn bot_line(&self, key: &str) -> String {
         let all = self.describe_bot();
         all.lines()
@@ -1225,6 +1285,7 @@ fn is_global(cmd: &Cmd) -> bool {
         cmd,
         Cmd::Stats { all: true }
             | Cmd::RoomList { .. }
+            | Cmd::Config { bot: true }
             | Cmd::Watch { .. }
             | Cmd::Unwatch(_)
             | Cmd::Rename { .. }

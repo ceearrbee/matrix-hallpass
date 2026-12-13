@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How It Works - matrix-hallpass</title>
+<meta name="description" content="Joiner experience, E2EE behavior, raid protection, privacy and limitations of matrix-hallpass.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+
+<h1>How it works</h1>
+<nav>
+  <a href="index.html">Overview</a>
+  <a href="install.html">Install (Sysadmins)</a>
+  <a href="admins.html">Rooms &amp; Spaces</a>
+  <a href="moderators.html">Moderators</a>
+  <a href="how-it-works.html" aria-current="page">How It Works</a>
+  <a href="https://github.com/ceearrbee/matrix-hallpass">Source</a>
+  <a href="https://github.com/ceearrbee/matrix-hallpass/releases">Releases</a>
+</nav>
+
+<h2>What joiners experience</h2>
+<ol>
+  <li>When someone joins a watched room, hallpass posts a notice mentioning them (or a shared group notice if several people join within 2 seconds in <code>any</code>, <code>count</code> or <code>phrase</code> mode).</li>
+  <li>If they reply to the notice, hallpass strips the quoted fallback before checking their answer.</li>
+  <li>Message edits and emoji reactions do not count; joiners must send a new message. Prefixing with <code>.hallpass &lt;code&gt;</code> also works.</li>
+  <li>If <code>max_attempts</code> wrong answers are sent, hallpass removes the joiner early with reason <code>"Too many wrong answers"</code>. Wrong guesses do not send a reply before removal.</li>
+  <li>Leaving and rejoining does not reset the timer; rejoining after a deadline grants 2 minutes.</li>
+</ol>
+
+<h2>Encrypted rooms (E2EE)</h2>
+<ul>
+  <li>In <code>any</code> and <code>count</code> modes, an event the bot cannot decrypt counts as activity.</li>
+  <li>In <code>phrase</code> and <code>code</code> modes, undecryptable events do not pass. Before removing someone, hallpass re-requests room keys up to 3 times with a growing wait.</li>
+</ul>
+
+<h2>Exemptions &amp; Synapse note</h2>
+<ul>
+  <li>Admins (<code>bot.admins</code>), users above <code>exempt_power_above</code>, <code>allow_users</code>, <code>allow_servers</code>, manual <code>exempt</code> users and past passers (<code>remember_passed</code>) skip checks.</li>
+  <li><code>exempt_invited</code> skips users invited by someone above <code>exempt_power_above</code>. Set <code>exempt_invited = false</code> in invite-only rooms. Note: <code>exempt_invited</code> relies on Synapse's <code>unsigned.prev_sender</code> and does nothing on non-Synapse servers.</li>
+</ul>
+
+<h2>Raids, gaps &amp; crash safety</h2>
+<ul>
+  <li>Past <code>max_pending_per_room</code> (default 5000), new joiners are kicked immediately without a notice (and overflow kicks never count toward <code>ban_after</code>).</li>
+  <li>Every sync batch and outgoing request is committed atomically in SQLite (<code>state.db</code>) with the sync token.</li>
+  <li>On sync gaps, hallpass scans up to 50 pending users per room (10 pages of 100 events) on an isolated request slot so scans never block kicks.</li>
+</ul>
+
+<h2>Privacy &amp; retention</h2>
+<ul>
+  <li>Message bodies are never written to stderr logs or <code>log_room</code>.</li>
+  <li><code>stats</code> and unwatched pending entries expire after 30 days.</li>
+  <li><code>passed</code> and <code>exempt</code> user IDs are kept until removed with <code>.hallpass forget</code> or <code>.hallpass unexempt</code>.</li>
+</ul>
+
+<p>Full technical details and benchmarks: <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/how-it-works.org">docs/how-it-works.org</a>.</p>
+
+<footer>
+  matrix-hallpass 0.1.1-rc2 ·
+  <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
+</footer>
+
+</main>
+</body>
+</html>

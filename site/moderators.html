@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moderators - matrix-hallpass</title>
+<meta name="description" content="Moderator command cheat sheet, room vs control-room rules and joiner FAQ for matrix-hallpass.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+
+<h1>Moderators</h1>
+<nav>
+  <a href="index.html">Overview</a>
+  <a href="install.html">Install (Sysadmins)</a>
+  <a href="admins.html">Rooms &amp; Spaces</a>
+  <a href="moderators.html" aria-current="page">Moderators</a>
+  <a href="how-it-works.html">How It Works</a>
+  <a href="https://github.com/ceearrbee/matrix-hallpass">Source</a>
+  <a href="https://github.com/ceearrbee/matrix-hallpass/releases">Releases</a>
+</nav>
+
+<h2>Moderator cheat sheet</h2>
+<pre><code>.hallpass pending lobby                         # who is still waiting
+.hallpass pass lobby @ann:example.org           # let Ann in right now
+.hallpass disable lobby 6h                      # pause checks for 6 hours
+.hallpass set allow_users +@bot:example.org     # add user without wiping allow_users
+.hallpass preview lobby message                 # preview the join notice</code></pre>
+
+<h2>Where to run commands</h2>
+<ul>
+  <li><strong>Inside a watched room:</strong> commands act on that room automatically.</li>
+  <li><strong>In the control room:</strong> name the room after the verb (<code>.hallpass pending lobby</code>). If only 1 room is watched, the room name is optional.</li>
+  <li><strong>Who can run them:</strong> moderators at or above <code>command_power_level</code> (default <code>50</code>) can run room commands. Bot-admin commands (<code>watch</code>, <code>unwatch</code>, <code>rename</code>, <code>rooms</code>, <code>stats all</code>, <code>config bot</code>, <code>summary</code>, <code>maxpending</code>, <code>dryrun all</code>) require <code>bot.admins</code> and are only accepted in the control room or allowed DMs.</li>
+</ul>
+
+<h2>Everyday moderator commands</h2>
+<table>
+  <tr><th>Command</th><th>What it does</th></tr>
+  <tr><td><code>.hallpass</code> / <code>.hallpass help</code></td><td>List commands, version and source link.</td></tr>
+  <tr><td><code>.hallpass status [room]</code></td><td>Show enabled state, mode, timeout, pending count and room powers.</td></tr>
+  <tr><td><code>.hallpass pending [room]</code></td><td>List joiners currently waiting to pass.</td></tr>
+  <tr><td><code>.hallpass pass [room] &lt;user&gt;</code></td><td>Pass a waiting user immediately.</td></tr>
+  <tr><td><code>.hallpass kick [room] &lt;user&gt;</code></td><td>Kick a user now (also triggers <code>redact_on_removal</code> if you have redact power).</td></tr>
+  <tr><td><code>.hallpass ban [room] &lt;user&gt;</code></td><td>Ban a user now (also triggers <code>redact_on_removal</code>).</td></tr>
+  <tr><td><code>.hallpass exempt [room] &lt;user&gt;</code></td><td>Skip checks for this user; <code>unexempt</code> removes, <code>exemptions</code> lists.</td></tr>
+  <tr><td><code>.hallpass forget [room] &lt;user&gt;</code></td><td>Clear a user's past pass so they are checked on their next join.</td></tr>
+  <tr><td><code>.hallpass set [room] allow_users +@u:s</code></td><td>Add or remove (<code>-</code>) entries without replacing the whole list (same for <code>allow_servers</code>).</td></tr>
+  <tr><td><code>.hallpass unset [room] &lt;key&gt;</code></td><td>Remove a command override and show the active config/default value.</td></tr>
+</table>
+
+<h2>Room rules snippet for joiners</h2>
+<pre><code>New members have 10 minutes to answer the verification notice in the room.
+Send a new message (edits and emoji reactions do not count). If you reply to
+the notice, make sure your reply still contains your answer or code.</code></pre>
+
+<p>Full command reference: <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/commands.org">docs/commands.org</a>.</p>
+
+<footer>
+  matrix-hallpass 0.1.1-rc2 ·
+  <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
+</footer>
+
+</main>
+</body>
+</html>

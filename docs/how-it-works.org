@@ -8,26 +8,27 @@ The challenge is plain text. It does nothing against a person, or a bot that can
 
 * Join process
 1. Someone joins a watched room.
-2. The bot posts a notice that says what to do and how long they have. Joins within 2 seconds share one notice.
+2. The bot posts a notice that says what to do and how long they have. Joins within 2 seconds share one notice (except in ~code~ mode, where each user needs their own code).
 3. The person answers before the time limit (~timeout~, 10 minutes by default).
 4. If they pass, they stay. They are not checked again (~remember_passed~).
 5. If they do not pass, the bot kicks them. With ~ban_after~ set, the Nth kick within ~ban_window~ is a ban.
 
 ** Check modes
-Each room picks one mode.
+Each room picks one mode:
 
-| mode     | passes when the person sends ...                                                      |
-|----------+---------------------------------------------------------------------------------------|
-| ~any~    | one ~m.room.message~ or ~m.sticker~ event                                             |
-| ~count~  | ~count~ such events                                                                   |
-| ~phrase~ | a text message equal to ~phrase~; case, spacing, quotes and end punctuation are ignored |
-| ~code~   | the random 6-character code in their notice                                           |
+| mode     | passes when the person sends ...                                                      | user friction | raid / spam notes                                                            | E2EE undecryptable events |
+|----------+---------------------------------------------------------------------------------------+---------------+------------------------------------------------------------------------------+---------------------------|
+| ~any~    | one ~m.room.message~ or ~m.sticker~ event                                             | lowest        | joins within 2s share 1 group notice                                         | counts as a message       |
+| ~count~  | ~count~ such events                                                                   | low           | joins within 2s share 1 group notice                                         | counts as a message       |
+| ~phrase~ | a text message equal to ~phrase~; case, spacing, quotes and end punctuation are ignored | medium        | joins within 2s share 1 group notice; ignores extra surrounding words        | re-requests keys (3 tries)|
+| ~code~   | the random 6-character code in their notice                                           | higher        | code notices capped at 2 per 2s per room; works with surrounding text        | re-requests keys (3 tries)|
 
 Details:
-- A reply to the notice does not pass on its own. The bot removes the quoted part of the reply, which holds the code.
-- Edits never count.
-- ~max_attempts~ removes someone early after that many wrong phrase or code answers.
-- In encrypted rooms, an event the bot cannot decrypt counts as activity. Before it removes someone, the bot asks for those events again, up to 3 times with a growing wait, in case the room key arrives late.
+- A reply to the notice does not pass on its own: the bot strips the quoted fallback, which holds the code.
+- Edits and reactions never count.
+- Prefixing an answer with ~.hallpass <code>~ also works.
+- ~max_attempts~ removes someone early after that many wrong phrase or code answers (with reason `"Too many wrong answers"`). Wrong guesses get no reply until removal.
+- In encrypted rooms, ~any~ and ~count~ treat an event the bot cannot decrypt as activity. In ~phrase~ and ~code~ modes, undecryptable events do not pass; before removing someone, the bot asks for keys up to 3 times with a growing wait, in case the room key arrives late.
 
 ** Leaving and rejoining
 Leaving and joining again does not reset the clock. Someone who rejoins after their deadline gets 2 more minutes.
@@ -40,7 +41,14 @@ Leaving and joining again does not reset the clock. Someone who rejoins after th
 - people who passed before (turn this off with ~remember_passed = false~)
 - people invited by someone with a power level above ~exempt_power_above~. An invite from an ordinary member does not count. ~exempt_invited = false~ turns this off.
 
-In an invite-only room (~join_rule~ is ~invite~ or ~knock~), set ~exempt_invited = false~. Otherwise everyone a moderator invites skips the check. If the bot joins an invite-only room with ~exempt_invited~ on, it posts a warning in the log room.
+*Important for invite-only rooms and non-Synapse servers:*
+- In an invite-only room (~join_rule~ is ~invite~, ~knock~, ~knock_restricted~, or ~private~), set ~exempt_invited = false~ if you want moderator-invited joiners to be checked. If the bot joins an invite-only room with ~exempt_invited~ on, it posts a warning in the log room.
+- ~exempt_invited~ relies on Synapse's non-standard ~unsigned.prev_sender~. On other homeservers it does nothing, with no warning.
+
+* Matrix Spaces
+hallpass watches individual rooms, not Matrix Spaces:
+- Watching a Space room ID does not protect its child rooms. Add each room you want protected in ~[[room]]~ or via ~.hallpass watch~.
+- Rooms with a ~restricted~ join rule (Space-gated rooms) are *not* treated as invite-only: normal joiners entering via Space membership are still checked, while direct invites from a moderator still follow ~exempt_invited~.
 
 * Raids
 ~max_pending_per_room~ (5000 by default) caps how many people can wait on a check in one room. Once a room hits the cap, the bot kicks new joiners at once, with no notice, until the number waiting goes down.
@@ -52,7 +60,7 @@ In an invite-only room (~join_rule~ is ~invite~ or ~knock~), set ~exempt_invited
 * Restarts and missed events
 hallpass runs a deadline only after it has handled a sync that started after that deadline. After a crash it re-reads events from its last saved sync position before it runs any deadline.
 
-When a sync skips events (a gap) or the bot starts with users pending, it reads the room history for them. One scan per room covers up to 50 pending users, earliest deadline first, and reads at most 10 pages of 100 events. When a sync gap arrives during a scan, what the scan found still counts. A room starts at most one scan per 30 seconds, and only one scan runs at a time across all rooms, on its own request slot, so scans never hold up kicks or deadline checks. A user the scan could not finish, or whose deadline comes first, is checked again on their own at their deadline.
+When a sync skips events (a gap) or the bot starts with users pending, it reads room history to check for missed answers. Each scan covers up to 50 pending users (earliest deadline first) across at most 10 pages of 100 events, at most once every 30 seconds per room. Scans run one at a time on a separate request slot so they never delay kicks, and anyone not reached by the scan is checked at their deadline.
 
 It ignores ~origin_server_ts~ on live events. A remote server can set that to any value.
 
@@ -64,6 +72,20 @@ It keeps a user in the room and warns in the log room after 3 failed tries at an
 - decrypting their messages
 
 When a watched room is upgraded, hallpass lets in everyone pending in the old room and stops checking it. The log room gets an error with the new room's ID. Add that room to the config by hand.
+
+* End-user experience and privacy
+What new joiners see:
+- On joining, they get a notice mentioning them (or a group notice during a raid) with the deadline.
+- In ~phrase~ mode, the message must match the phrase (without extra greeting words); in ~code~ mode, the 6-character code can appear inside a sentence.
+- Editing a typoed message does not re-check it; send a new message instead.
+- Message text is never logged. Pending rows for unwatched rooms and ~stats~ are kept for 30 days; ~passed~ and ~exempt~ user IDs are kept until removed with ~.hallpass forget~ or ~.hallpass unexempt~.
+
+Optional FAQ snippet for room rules:
+#+begin_src text
+New members have 10 minutes to answer the verification notice in the room.
+Send a new message (edits and emoji reactions do not count). If you reply to
+the notice, make sure your reply still contains your answer or code.
+#+end_src
 
 * Data storage
 Everything is in ~state.db~, a SQLite file in the state directory:
@@ -83,7 +105,6 @@ hallpass writes each sync batch and the new sync position in one transaction. On
 - Refresh-token rotation is not crash-safe. If the process dies between a token refresh and saving ~session.json~, the next start exits with code 3 and needs a new login (a new device).
 - A fresh start with an empty SDK store does not check joins that happened while the bot was down. Joins first seen more than 1 hour after they happened are let in. Both cases let people in.
 - A member event without ~prev_content~ counts as a join. A profile change from a server that leaves it out would check a member again. This has not been seen on Synapse.
-- ~exempt_invited~ needs Synapse's non-standard ~unsigned.prev_sender~. On other homeservers it does nothing, with no warning.
 - During catch-up, commands with a server timestamp more than 5 minutes old are dropped. This is the one place the bot trusts a server timestamp, and it only affects allowed senders.
 - A raid that arrives with sync gaps costs one history read per joiner the room scan did not reach: up to 10 pages each, two reads for some after a later gap, 4 at a time. The room scan reaches 50 joiners per 30 seconds.
 - In ~code~ mode, a raid of more than about 50 joiners within 2 seconds means later joiners see their notice late. Code notices are capped at 2 per room every 2 seconds.

@@ -1,6 +1,19 @@
 #+title: matrix-hallpass documentation
 
-- [[file:how-it-works.org][How it works]]: what the bot checks, who it skips, raids, and its known limits.
-- [[file:install.org][Install and run]]: the bot account, secrets, the setup wizard, systemd, Podman, exit codes.
-- [[file:commands.org][Commands]]: what to type in Matrix, and who may type it.
-- [[file:configuration.org][Configuration]]: every key in the config file, with its default and limits.
+Choose the guide for your role:
+
+* Host sysadmins (install, secrets, upgrades)
+- [[file:install.org][Install and run]]: bot account, Synapse rate limits, secrets, setup wizard, Podman Quadlet, systemd, upgrades, rollback, and exit-code troubleshooting.
+- [[file:configuration.org][Configuration]]: ~[matrix]~, ~[bot]~, and ~[logging]~ settings, plus [[file:../config.example.toml][config.example.toml]].
+- [[file:../SECURITY.org][Security]]: reporting vulnerabilities and threat model notes.
+
+* Room and space admins (policies, modes, exemptions)
+- [[file:how-it-works.org][How it works]]: choosing a check mode, exemptions, Matrix Spaces, raids, E2EE behavior, and known limits.
+- [[file:configuration.org::*Room settings: ~\[defaults\]~ and ~\[\[room\]\]~][Room settings]]: ~[defaults]~ and ~[[room]]~ keys, templates, ban escalation, and allowlists.
+
+* Moderators (daily commands)
+- [[file:commands.org][Commands]]: moderator cheat sheet, room vs. control-room commands, settings overrides, and log-room output.
+
+* Project
+- [[file:../CHANGELOG.org][CHANGELOG.org]]: changes per release.
+- [[file:../CONTRIBUTING.org][CONTRIBUTING.org]]: running checks, e2e/fault/load tests, and releasing.

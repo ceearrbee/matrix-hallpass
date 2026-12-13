@@ -1,25 +1,67 @@
 #+title: matrix-hallpass commands
 #+options: toc:2
 
-You control the bot by sending messages in Matrix. Each command starts with ~command_prefix~, ~.hallpass~ by default.
+You control the bot by sending messages in Matrix. Each command starts with ~command_prefix~, ~.hallpass~ by default. Sending bare ~.hallpass~ shows ~help~.
 
-* Common tasks
+* Moderator cheat sheet
 #+begin_src text
-.hallpass pending lobby          who in "lobby" has not passed yet
-.hallpass pass lobby @ann:example.org     let Ann in now
-.hallpass timeout lobby 15m      give new joiners 15 minutes
-.hallpass mode lobby code        ask for a random code
-.hallpass dryrun lobby off       start kicking for real
-.hallpass stats lobby            counts of checks and outcomes
+.hallpass pending lobby                  # who in "lobby" is still waiting
+.hallpass pass lobby @ann:example.org    # let Ann pass right now
+.hallpass disable lobby 6h               # pause checks for 6 hours (e.g. during an event)
+.hallpass set allow_users +@bot:example.org   # add a user to allow_users without wiping the list
+.hallpass preview lobby message          # preview the join notice with sample values
 #+end_src
 
 * Which room a command acts on
 - Inside a watched room, a command acts on that room.
 - In the control room, name the room after the command word. Use its ID, alias, or the ~name~ from its ~[[room]]~ table: ~.hallpass pending lobby~.
 - With only one watched room, control-room commands act on it without a name.
+- When 2 or more rooms are watched and `[room]` is omitted in the control room: ~pending~, ~pass~, ~kick~, and room settings return a prompt asking you to name the room; ~status~ lists all rooms; ~stats~ shows global + all rooms; ~config~ shows ~[bot]~ and ~[defaults]~ (requires ~bot.admins~).
+
+* Room moderator commands
+Anyone whose power level in the room is at least ~command_power_level~ (50 by default) or who is listed in ~bot.admins~ may run these for that room.
+
+| command                                       | what it does                                                                                              |
+|-----------------------------------------------+-----------------------------------------------------------------------------------------------------------|
+| ~help~ (or bare ~.hallpass~)                  | list commands, the version and the source link                                                            |
+| ~version~                                     | version, git revision, build time (UTC), target and compiler                                              |
+| ~status [room]~                               | per-room state: enabled/disabled, mode, timeout, pending count, members, nick, and power levels           |
+| ~stats [room]~                                | counts of checks and outcomes for a room                                                                  |
+| ~pending [room]~                              | people who have not passed yet                                                                            |
+| ~pass [room] <user>~                          | let a waiting person in now                                                                               |
+| ~kick [room] <user>~                          | remove a person now; requires the room's kick level and more power than target (admins need neither). Triggers ~redact_on_removal~ if the moderator has redact power |
+| ~ban [room] <user>~                           | ban a person now; requires the room's ban level and more power than target (admins need neither). With ~redact_on_removal~, redaction goes out with the ban even if the ban fails |
+| ~exempt [room] <user>~ / ~unexempt [room] <user>~ | never check this person / check them again                                                            |
+| ~exemptions [room]~                           | list people exempted by command (and summary of ~allow_users~, ~allow_servers~, ~exempt_power_above~)    |
+| ~forget [room] <user>~                        | drop a person's earlier pass                                                                              |
+| ~set [room] <key> <value>~                    | change a room setting (saved in SQLite); for ~allow_users~/~allow_servers~, ~+item~ / ~-item~ adds or removes |
+| ~unset [room] <key>~                          | undo a room setting change and show the active value                                                      |
+| ~reset [room]~                                | undo all of the room's setting changes                                                                    |
+| ~config [room]~                               | a room's effective settings (~*~ marks values changed by command)                                         |
+| ~<setting> [room] [value]~                    | set a setting, or show it without a value                                                                 |
+| ~enable [room]~ / ~disable [room]~            | turn checks on or off for the room                                                                        |
+| ~disable [room] <time>~ / ~enable [room] <time>~ | turn checks off (or on) for 1m to 30d (~disable lobby 6h~), then reverse. A later ~enable~, ~disable~, ~set enabled~, ~unset enabled~ or ~reset~ cancels the timer, as does a reload changing ~enabled~ in the config file. ~config~ and ~status~ show the time left |
+| ~nick [room] [text]~                          | set the bot's display name in the room (~nick~ setting); ~unset nick~ puts the profile name back; a rename is undone within a minute |
+| ~preview [room] [text]~                       | show ~message~, ~groupmsg~, ~passmsg~, ~kickmsg~, ~fullmsg~ or ~banmsg~ filled with sample values         |
+
+* Bot admin commands
+These require the sender to be in ~bot.admins~ and are refused inside watched rooms (run them in ~control_room~ or a DM when allowed):
+
+| command                             | what it does                                                                                          |
+|-------------------------------------+-------------------------------------------------------------------------------------------------------|
+| ~config bot~                        | show ~[bot]~ settings and ~[defaults]~                                                                |
+| ~stats all~                         | counts of checks and outcomes across all rooms                                                        |
+| ~rooms~ / ~rooms <room>~ / ~rooms short~ | the bot header, then each watched room's names, link, connection, settings, powers, pending, and 7-day stats |
+| ~watch <#alias or !id> [name]~      | watch a room; the bot joins it; saved in SQLite; at most 100 rooms in all                             |
+| ~unwatch <room>~                    | stop watching a room added with ~watch~; waiting people go unchecked; the bot stays in the room       |
+| ~rename <room> <name>~ / ~off~      | set or clear a room's command name; saved in SQLite; wins over the file's ~name~                      |
+| ~summary [HH:MM / off / default]~   | show or set ~daily_summary~ (UTC); ~default~ goes back to the config file value                       |
+| ~summary now~                       | post the last 24 hours' summary to the log room now (or here, when there is no log room)              |
+| ~maxpending [N / default]~          | show or set ~max_pending_per_room~                                                                    |
+| ~dryrun all [on / off / default]~   | show or set ~[bot] dry_run~ for every room; ~--dry-run~ still keeps it on                             |
 
 * Settings as commands
-Each setting is also a command. Without a value it shows the current value.
+Each room setting is also a command. Without a value it shows the current value.
 #+begin_src text
 .hallpass dryrun off                     set dry_run
 .hallpass mode code                      the check type
@@ -30,6 +72,7 @@ Each setting is also a command. Without a value it shows the current value.
 .hallpass message "{user}: welcome! Say something within {time}, or you will be removed."
 .hallpass kickmsg "Did not say hello in time"
 .hallpass passmsg "{user}: you're in, welcome!"   posted after someone answers; "" turns it off
+.hallpass set allow_users +@alice:example.org     add to allow_users without replacing
 .hallpass nick lobby "Hallpass"          the bot's display name in that room
 .hallpass preview kickmsg                shows the text filled with sample values
 .hallpass timeout                        shows: timeout = 15m * in lobby
@@ -50,39 +93,6 @@ Short names for settings:
 | ~banmsg~   | ~ban_reason~            |
 | ~attempts~ | ~max_attempts~          |
 
-* All commands
-| command                             | what it does                                                                                       |
-|-------------------------------------+----------------------------------------------------------------------------------------------------|
-| ~help~                              | list commands, the version and the source link                                                     |
-| ~status [room]~                     | state of the bot and the room                                                                      |
-| ~stats [room]~ / ~stats all~        | counts of checks and outcomes, one line per room                                                   |
-| ~pending [room]~                    | people who have not passed yet                                                                     |
-| ~pass [room] <user>~                | let a waiting person in now                                                                        |
-| ~kick [room] <user>~                | remove a person now; you need the room's kick level and more power than them (admins need neither) |
-| ~ban [room] <user>~                 | ban a person now; you need the room's ban level and more power than them (admins need neither). With ~redact_on_removal~ the redaction goes out with the ban, even if the ban then fails |
-| ~exempt~ / ~unexempt [room] <user>~ | never check this person / check them again                                                         |
-| ~exemptions [room]~                 | list people exempted by command                                                                    |
-| ~forget [room] <user>~              | drop a person's earlier pass                                                                       |
-| ~set [room] <key> <value>~          | change a room setting (saved in SQLite)                                                            |
-| ~unset [room] <key>~                | undo a room setting change                                                                         |
-| ~reset [room]~                      | undo all of the room's setting changes                                                             |
-| ~config [room]~ / ~config bot~      | a room's settings, ~*~ marks values changed by command; ~bot~: the bot settings and defaults       |
-| ~<setting> [room] [value]~          | set a setting, or show it without a value                                                          |
-| ~enable [room]~ / ~disable [room]~  | turn checks on or off for the room                                                                 |
-| ~disable [room] <time>~             | turn checks off for 1m to 30d (~disable kagi 6h~), then on again; ~enable [room] <time>~ is the reverse. A timer is set only when the command changes the state; otherwise a running timer stays. A later ~enable~, ~disable~, ~set enabled~, ~unset enabled~ or ~reset~ cancels the timer, as does a reload that changes ~enabled~ in the config file. ~config~ and ~status~ show the time left |
-| ~nick [room] [text]~                | set the bot's display name in the room (~nick~ setting); ~unset nick~ puts the profile name back; a rename is undone within a minute |
-| ~rooms~                             | the bot, then each watched room: names, link, connection, settings, powers, pending; see below     |
-| ~rooms <room>~ / ~rooms short~      | one room's block / one line per room                                                               |
-| ~preview [room] [text]~             | show ~message~, ~groupmsg~, ~passmsg~, ~kickmsg~, ~fullmsg~ or ~banmsg~ filled with sample values  |
-| ~watch <#alias or !id> [name]~      | watch a room; the bot joins it; saved in SQLite; at most 100 rooms in all                          |
-| ~unwatch <room>~                    | stop watching a room added with ~watch~; waiting people go unchecked; the bot stays in the room    |
-| ~rename <room> <name>~ / ~off~      | set or clear a room's command name; saved in SQLite; wins over the file's ~name~                   |
-| ~summary [HH:MM / off / default]~   | show or set ~daily_summary~ (UTC); ~default~ goes back to the config file value                    |
-| ~summary now~                       | post the last 24 hours' summary to the log room now (here, when there is no log room)              |
-| ~maxpending [N / default]~          | show or set ~max_pending_per_room~                                                                 |
-| ~dryrun all [on / off / default]~   | show or set ~[bot] dry_run~ for every room; ~--dry-run~ still keeps it on                          |
-| ~version~                           | version, git revision, build time (UTC), target and compiler                                       |
-
 * The ~rooms~ overview
 ~rooms~ starts with the bot: its ID and profile name, the control and log room, ~dry run all~, ~max_pending_per_room~, ~daily_summary~ and how many of 100 rooms are watched. Then each watched room has a block:
 #+begin_src text
@@ -91,26 +101,26 @@ Apple [apple]
   link     https://matrix.to/#/#apple:example.org
   bot      joined, 42 members, join rule public, config file
   assigned enabled, dry run off, mode count 3, timeout 5m *, notify on, nick "Hallpass", ban_after 0, exemptions 1
-  health   powers missing redact, 2 pending, 7 days: 12 passed, 3 left, 4 kicked, 0 banned
+  health   powers missing redact (have 50, need 75), 2 pending, 7 days: 12 passed, 3 left, 4 kicked, 0 banned
 #+end_src
 - The title is the room's Matrix name and the ~[command name]~ from the file or ~rename~.
 - ~bot~ shows the bot's membership, the joined member count, the join rule and where the room comes from (~config file~ or ~added by watch~). An upgraded room says where it went.
 - ~assigned~ shows the settings in force. ~*~ marks a value changed by command. ~exemptions~ counts people exempted by command.
-- ~health~ shows ~powers ok~, ~powers missing kick, redact~ or ~powers unknown~ (before the first check), the pending count and the last 7 days of ~stats~.
+- ~health~ shows ~powers ok~, ~powers missing ...~ (with numeric levels when known), or ~powers unknown~ (before the first check), the pending count, and the last 7 days of ~stats~.
 - Names, member counts and join rules come from the bot's local store, with no request per room. The profile name in the header is one request. Names from the room are cut to 80 bytes and put on one line.
 - A long answer goes out in several notices. ~status~ also shows the room's ~nick~.
 
 * Lines in the log room
 The log room gets one line per decision, in batches of at most 120 lines every 5 seconds.
-| tag                  | meaning                                                                                                    |
-|----------------------+------------------------------------------------------------------------------------------------------------|
-| ~[Watching]~         | someone joined. The line says what they must do, the time they have and what happens if they do not: ~must post any message within 30m or be kicked; notice posted~. ~or be banned~ shows with ~ban_after = 1~, and ~or be kicked (ban at 3 kicks in 30d)~ with a higher ~ban_after~; ~no notice (notify off)~ shows when ~notify~ is off. |
+| tag                    | meaning                                                                                                    |
+|------------------------+------------------------------------------------------------------------------------------------------------|
+| ~[Watching]~           | someone joined. The line says what they must do, the time they have and what happens if they do not: ~must post any message within 30m or be kicked; notice posted~. ~or be banned~ shows with ~ban_after = 1~, and ~or be kicked (ban at 3 kicks in 30d)~ with a higher ~ban_after~; ~no notice (notify off)~ shows when ~notify~ is off. |
 | ~[Watching (dry run)]~ | the same in dry run. No notice is posted and nobody is removed: ~dry run: no notice, no kick~.            |
-| ~[Would kick]~ / ~[Would ban]~ | dry run only: the removal that would have happened, with the reason                              |
-| ~[Passed]~, ~[Kicked]~, ~[Banned]~ | a joiner answered, or was removed                                                          |
-| ~[Error] missing power~ | the bot lacks a power it needs in a room (kick, ban, redact or send messages)                           |
-| ~[Powers OK]~        | a missing power is back: ~the bot can now kick, redact~. Nothing is posted when a room starts with all powers. |
-| ~[Nick]~             | the bot's display name in a room was set; ~[Error] nick~ says why it failed; ~[Warning] nick~: the name was changed again within a minute; it is put back when the minute is up |
+| ~[Would kick]~ / ~[Would ban]~ | dry run only: the removal that would have happened, with the reason                                |
+| ~[Passed]~, ~[Kicked]~, ~[Banned]~ | a joiner answered, or was removed                                                              |
+| ~[Error] missing power~ | the bot lacks a power it needs in a room (kick, ban, redact or send messages)                             |
+| ~[Powers OK]~          | a missing power is back: ~the bot can now kick, redact~. Nothing is posted when a room starts with all powers. |
+| ~[Nick]~               | the bot's display name in a room was set; ~[Error] nick~ says why it failed; ~[Warning] nick~: the name was changed again within a minute; it is put back when the minute is up |
 
 The ~stats~ counts keep the word "challenged" for joiners who were put under a check. A ~stats~ line and the daily summary show what happened to them:
 #+begin_src text
@@ -125,15 +135,14 @@ lobby: 0 pending, 8 challenged, 5 passed, 1 timed out, 0 wrong answers, 2 left, 
 - Rooms added with ~watch~ stay after restarts and reloads. Their settings come from ~[defaults]~ and ~set~.
 - A ~[[room]]~ table in the config file for the same room wins over the saved one.
 - ~unwatch~ refuses rooms from the config file. Remove the table and reload instead.
-- Waiting people of an unwatched room stay on disk for 30 days. A ~watch~ in that time checks them
-  against the room history again, and removes the ones still overdue.
+- Waiting people of an unwatched room stay on disk for 30 days. A ~watch~ in that time checks them against the room history again, and removes the ones still overdue.
 - ~watch~ refuses the control room and the log room.
 - ~rename~ names any watched room. Names must be unique. ~off~ removes a name, even one from the config file.
 
 * Who may run commands
 - Anyone in ~admins~ may run every command, with no rate limit.
-- Anyone whose power level in a room is at least ~command_power_level~ (50 by default) may run commands for that room. In the control room, they still need that power level in the room they name.
-- These commands need ~admins~: ~config bot~, ~stats all~, ~rooms~ (all forms), ~watch~, ~unwatch~, ~rename~, ~summary~, ~maxpending~, ~dryrun all~. Inside a watched room they are refused, and ~config~ shows that room.
+- Anyone whose power level in a room is at least ~command_power_level~ (50 by default) may run room moderator commands for that room. In the control room, they still need that power level in the room they name.
+- Bot admin commands (~config bot~, ~stats all~, ~rooms~, ~watch~, ~unwatch~, ~rename~, ~summary~, ~maxpending~, ~dryrun all~) need ~admins~ and are refused inside watched rooms.
 - ~version~ answers anyone who may run commands.
 - The log room only receives records. It does not take commands, unless it is also the control room.
 - Anyone else gets no reply. One exception: a user with ~command_power_level~ in the control room gets ~help~.
@@ -145,8 +154,9 @@ lobby: 0 pending, 8 challenged, 5 passed, 1 timed out, 0 wrong answers, 2 left, 
 - Three ~[bot]~ settings also have commands: ~summary~, ~maxpending~ and ~dryrun all~. Their values are saved in SQLite and win over the file across reloads and restarts. ~config bot~ marks them with ~*~. ~default~ drops the saved value.
 - A reload that changes ~homeserver~, ~user_id~ or ~state_dir~ is refused until a restart. ~--dry-run~ stays on.
 - On/off values: ~on~ / ~off~, ~true~ / ~false~, ~yes~ / ~no~, or ~1~ / ~0~.
-- Times: ~90s~, ~10m~, ~1h30m~, ~2d~.
-- Lists are separated by spaces.
+- Times: ~90s~, ~10m~, ~1h30m~, ~2d~ (no spaces).
+- Lists (~allow_users~, ~allow_servers~) are separated by spaces or commas. Use ~+item~ / ~-item~ to add or remove without replacing the whole list.
 - Values with spaces go in double quotes: ~.hallpass set phrase "I have read the rules"~.
+- Passing ~""~ to ~passmsg~, ~message~, ~groupmsg~, ~fullmsg~, or ~nick~ saves an explicit empty override (turning ~passmsg~ / ~nick~ off, or restoring built-in text for notices) that overrides ~config.toml~ until ~unset~. Use ~unset <key>~ to revert to ~config.toml~. ~kickmsg~ and ~banmsg~ cannot be empty.
 - When the phrase changes, people already waiting may answer with the old phrase or the new one.
 - A new ~max_attempts~ applies at once to people already waiting. Other settings apply to new joins.

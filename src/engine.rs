@@ -349,6 +349,35 @@ struct Bucket {
     at: Instant,
 }
 
+/// Numeric power levels for diagnostics when a required power is missing.
+#[derive(Clone, PartialEq, Eq)]
+struct PowerDetail {
+    have: String,
+    kick: i64,
+    ban: i64,
+    redact: i64,
+    send: i64,
+}
+
+impl PowerDetail {
+    fn from_levels(pl: &RoomPowerLevels, bot: &UserId) -> Self {
+        let have = i64::from(pl.users.get(bot).copied().unwrap_or(pl.users_default)).to_string();
+        let send_event: matrix_sdk::ruma::events::TimelineEventType = MessageLikeEventType::RoomMessage.into();
+        let send = i64::from(pl.events.get(&send_event).copied().unwrap_or(pl.events_default));
+        Self { have, kick: i64::from(pl.kick), ban: i64::from(pl.ban), redact: i64::from(pl.redact), send }
+    }
+
+    fn note(&self, what: &str) -> String {
+        let need = match what {
+            "kick" => self.kick,
+            "ban" => self.ban,
+            "redact" => self.redact,
+            _ => self.send,
+        };
+        format!("(have {}, need {need})", self.have)
+    }
+}
+
 /// Bot permissions in a room, to report changes once.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Powers {
@@ -425,6 +454,7 @@ struct RoomState {
     /// Users who answered, waiting for the pass message.
     welcome: Option<ChallengeQueue>,
     powers: Option<Powers>,
+    power_detail: Option<PowerDetail>,
     /// What the last power report said the bot lacks, to tell when it is back.
     missing: Vec<&'static str>,
     power_cache: Option<RoomPowerLevels>,
@@ -632,29 +662,44 @@ fn load_bot_overrides(store: &Store) -> Result<BotOverrides, crate::store::Store
     Ok(o)
 }
 
-/// The policy and stored overrides of each room in the config.
-fn load_confs(cfg: &Config, store: &Store) -> Result<HashMap<OwnedRoomId, RoomConf>, crate::store::StoreError> {
+struct LoadedConfs {
+    confs: HashMap<OwnedRoomId, RoomConf>,
+    invalid: Vec<(OwnedRoomId, String)>,
+}
+
+/// The policy and stored overrides of each room in the config, plus any rooms whose stored
+/// overrides no longer validate with the file.
+fn load_confs(cfg: &Config, store: &Store) -> Result<LoadedConfs, crate::store::StoreError> {
     let mut confs = HashMap::new();
+    let mut invalid = Vec::new();
     for room in cfg.rooms.iter().map(|r| &r.id) {
         // An SQLite error fails the start: running without stored overrides would let
         // the next command overwrite them. A row that no longer parses is skipped.
         let layer = skip_corrupt(store.overrides(room), room.as_str())?;
-        confs.insert(room.clone(), room_conf(cfg, room, layer));
+        let (conf, err) = room_conf_checked(cfg, room, layer);
+        if let Some(e) = err {
+            invalid.push((room.clone(), e));
+        }
+        confs.insert(room.clone(), conf);
     }
-    Ok(confs)
+    Ok(LoadedConfs { confs, invalid })
+}
+
+fn room_conf(cfg: &Config, room: &RoomId, layer: Option<PolicyLayer>) -> RoomConf {
+    room_conf_checked(cfg, room, layer).0
 }
 
 /// A room's policy with its stored overrides. Overrides that no longer validate are
 /// ignored, except `enabled`: a room an operator disabled stays disabled.
-fn room_conf(cfg: &Config, room: &RoomId, layer: Option<PolicyLayer>) -> RoomConf {
+fn room_conf_checked(cfg: &Config, room: &RoomId, layer: Option<PolicyLayer>) -> (RoomConf, Option<String>) {
     let policy = cfg.policy_for(room, layer.as_ref());
     match policy.validate() {
-        Ok(()) => RoomConf { policy, overrides: layer },
+        Ok(()) => (RoomConf { policy, overrides: layer }, None),
         Err(e) => {
             tracing::warn!(room = %room, error = %e, "stored overrides are invalid with this config; ignoring them");
             let only = PolicyLayer { enabled: layer.as_ref().and_then(|l| l.enabled), ..PolicyLayer::default() };
             let overrides = (only != PolicyLayer::default()).then_some(only);
-            RoomConf { policy: cfg.policy_for(room, overrides.as_ref()), overrides }
+            (RoomConf { policy: cfg.policy_for(room, overrides.as_ref()), overrides }, Some(e))
         }
     }
 }
@@ -707,7 +752,8 @@ impl Engine {
             store.remove_watched(room)?;
         }
         let cfg = Arc::new(cfg);
-        let rooms = load_confs(&cfg, &store)?
+        let LoadedConfs { confs: loaded_confs, .. } = load_confs(&cfg, &store)?;
+        let rooms = loaded_confs
             .into_iter()
             .map(|(room, conf)| (room, RoomState { conf: Some(conf), ..RoomState::default() }))
             .collect();
@@ -1078,7 +1124,6 @@ impl Engine {
         self.rooms.get(room).is_some_and(|r| r.conf.is_some())
     }
 
-    /// The watched rooms, sorted.
     fn watched_rooms(&self) -> Vec<&OwnedRoomId> {
         let mut rooms: Vec<&OwnedRoomId> =
             self.rooms.iter().filter(|(_, st)| st.conf.is_some()).map(|(room, _)| room).collect();
@@ -1311,7 +1356,6 @@ impl Engine {
         self.write(|s| s.upsert_pending(&p));
     }
 
-    /// The watched rooms that run in dry run now.
     fn dry_rooms(&self) -> Vec<OwnedRoomId> {
         self.watched_rooms().into_iter().filter(|r| self.cfg.dry(&self.policy(r))).cloned().collect()
     }
@@ -1410,7 +1454,8 @@ impl Engine {
         // `--dry-run` is not in the file, so a reload keeps it on.
         let Effective { cfg, shadowed, bot: bot_overrides, masked } =
             with_watched(&new_cfg, &self.store, self.cli_dry_run).map_err(|e| format!("database error: {e}"))?;
-        let mut confs = load_confs(&cfg, &self.store).map_err(|e| format!("database error: {e}"))?;
+        let LoadedConfs { mut confs, invalid: invalid_overrides } =
+            load_confs(&cfg, &self.store).map_err(|e| format!("database error: {e}"))?;
         // One transaction: dropping rooms is one commit, and a failed write undoes all of it.
         self.begin_tx();
         for room in &shadowed {
@@ -1430,9 +1475,8 @@ impl Engine {
         let added: Vec<OwnedRoomId> = confs.keys().filter(|r| !self.is_watched(r)).cloned().collect();
         let was_dry = self.dry_rooms();
         // An edit of `enabled` in the file is the operator's latest word: it ends a timed toggle.
-        let file_enabled = |c: &Config, room: &RoomId| {
-            c.rooms.iter().find(|r| r.id == room).and_then(|r| r.policy.enabled).or(c.defaults.enabled)
-        };
+        let file_enabled =
+            |c: &Config, room: &RoomId| (c.room(room).and_then(|r| r.policy.enabled), c.policy_for(room, None).enabled);
         let edited: Vec<OwnedRoomId> =
             self.toggles.keys().filter(|r| file_enabled(&self.cfg, r) != file_enabled(&cfg, r)).cloned().collect();
         self.cfg = Arc::new(cfg);
@@ -1456,8 +1500,29 @@ impl Engine {
         self.bot_overrides = bot_overrides;
         self.file_bot = new_cfg.bot.clone();
         for (room, conf) in confs {
+            if conf.overrides.as_ref().is_some_and(|o| o != &PolicyLayer::default()) {
+                let file_only = self.cfg.policy_for(&room, None);
+                if conf.policy != file_only {
+                    self.audit_record(
+                        Level::Warn,
+                        "setting overridden",
+                        Some(&room),
+                        None,
+                        "stored command settings override values from the config file",
+                    );
+                }
+            }
             self.room_mut(&room).conf = Some(conf);
             self.refresh_missing(&room);
+        }
+        for (room, err) in invalid_overrides {
+            self.audit_record(
+                Level::Warn,
+                "overrides ignored",
+                Some(&room),
+                None,
+                &format!("stored overrides are invalid with this config ({err}); ignoring them"),
+            );
         }
         for st in self.rooms.values_mut() {
             st.power_cache = None;
@@ -1506,6 +1571,7 @@ impl Engine {
                 Some(()) = reload_rx.recv() => {
                     if let Err(e) = self.reload_from_disk().await {
                         tracing::error!(error = %e, "config reload failed");
+                        self.audit_record(Level::Error, "config reload failed", None, None, &e);
                     }
                 }
                 () = tokio::time::sleep(sleep) => {}
@@ -1710,7 +1776,6 @@ impl Engine {
         }
     }
 
-    /// Post the summary to the log room (and the service log).
     fn post_summary(&mut self, now: i64) {
         let text = self.summary_text(now);
         tracing::info!(target: "audit", action = "daily summary", detail = %text);
@@ -1947,12 +2012,10 @@ impl Engine {
         }
     }
 
-    /// Log a removal for ban escalation.
     fn record_kick(&mut self, room: &RoomId, user: &UserId, ts: i64) {
         self.write(|s| s.record_kick(room, user, ts));
     }
 
-    /// Remember a pass.
     fn record_passed(&mut self, room: &RoomId, user: &UserId, ts: i64) {
         self.write(|s| s.add_passed(room, user, ts));
     }
@@ -2682,6 +2745,8 @@ impl Engine {
             redact: pl.user_can_redact_event_of_other(&self.bot),
             send: pl.user_can_send_message(&self.bot, MessageLikeEventType::RoomMessage),
         };
+        let detail = PowerDetail::from_levels(&pl, &self.bot);
+        self.room_mut(room).power_detail = Some(detail);
         let policy = self.policy(room);
         if self.room_mut(room).powers.replace(now_powers) != Some(now_powers) {
             let missing = now_powers.missing(&policy);
@@ -2899,7 +2964,6 @@ impl Engine {
         }
     }
 
-    /// Feed one message to a pending entry.
     fn apply_message(&mut self, key: &Key, m: &MessageEv, source: Source) {
         let policy = self.policy(&key.0);
         let Some(e) = self.entries.get_mut(key) else { return };
@@ -3101,11 +3165,13 @@ impl Engine {
         e.phase = Phase::Removing;
         e.banning = ban;
         let (join, counts, cancel) = (e.next_ref(), !e.p.extra.overflow, e.cancel.clone());
+        let wrong_answers = e.p.extra.fail_reason.as_deref().is_some_and(|r| r.starts_with("too many wrong answers"));
         self.save(key);
         let reason = match (ban, policy.overflow_reason) {
             (true, _) => policy.ban_reason,
             (false, Some(r)) if !counts => r,
             (false, None) if !counts => config::OVERFLOW_REASON.to_owned(),
+            (false, _) if wrong_answers => "Too many wrong answers".to_owned(),
             (false, _) => policy.kick_reason,
         };
         self.send(Outgoing::Remove { join, ban, counts, reason, cancel });

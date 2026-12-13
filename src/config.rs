@@ -614,7 +614,6 @@ pub struct RoomConfig {
     pub from_command: bool,
 }
 
-/// A policy layer from a TOML table.
 fn layer_from_table(table: toml::Table) -> Result<PolicyLayer, String> {
     PolicyLayer::deserialize(toml::Value::Table(table)).map_err(|e| e.to_string())
 }
