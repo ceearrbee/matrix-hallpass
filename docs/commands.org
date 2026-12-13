@@ -58,8 +58,8 @@ Short names for settings:
 | ~stats [room]~ / ~stats all~        | counts of checks and outcomes, one line per room                                                   |
 | ~pending [room]~                    | people who have not passed yet                                                                     |
 | ~pass [room] <user>~                | let a waiting person in now                                                                        |
-| ~kick [room] <user>~                | remove a person now                                                                                |
-| ~ban [room] <user>~                 | ban a person now                                                                                   |
+| ~kick [room] <user>~                | remove a person now; you need the room's kick level and more power than them (admins need neither) |
+| ~ban [room] <user>~                 | ban a person now; you need the room's ban level and more power than them (admins need neither). With ~redact_on_removal~ the redaction goes out with the ban, even if the ban then fails |
 | ~exempt~ / ~unexempt [room] <user>~ | never check this person / check them again                                                         |
 | ~exemptions [room]~                 | list people exempted by command                                                                    |
 | ~forget [room] <user>~              | drop a person's earlier pass                                                                       |
@@ -69,19 +69,19 @@ Short names for settings:
 | ~config [room]~ / ~config bot~      | a room's settings, ~*~ marks values changed by command; ~bot~: the bot settings and defaults       |
 | ~<setting> [room] [value]~          | set a setting, or show it without a value                                                          |
 | ~enable [room]~ / ~disable [room]~  | turn checks on or off for the room                                                                 |
-| ~disable [room] <time>~             | turn checks off for 1m to 30d (~disable kagi 6h~), then on again; ~enable [room] <time>~ is the reverse. A later ~enable~, ~disable~, ~set enabled~, ~unset enabled~ or ~reset~ cancels the timer. ~config~ and ~status~ show the time left |
+| ~disable [room] <time>~             | turn checks off for 1m to 30d (~disable kagi 6h~), then on again; ~enable [room] <time>~ is the reverse. A timer is set only when the command changes the state; otherwise a running timer stays. A later ~enable~, ~disable~, ~set enabled~, ~unset enabled~ or ~reset~ cancels the timer, as does a reload that changes ~enabled~ in the config file. ~config~ and ~status~ show the time left |
 | ~nick [room] [text]~                | set the bot's display name in the room (~nick~ setting); ~unset nick~ puts the profile name back; a rename is undone within a minute |
 | ~rooms~                             | the bot, then each watched room: names, link, connection, settings, powers, pending; see below     |
 | ~rooms <room>~ / ~rooms short~      | one room's block / one line per room                                                               |
 | ~preview [room] [text]~             | show ~message~, ~groupmsg~, ~passmsg~, ~kickmsg~, ~fullmsg~ or ~banmsg~ filled with sample values  |
 | ~watch <#alias or !id> [name]~      | watch a room; the bot joins it; saved in SQLite; at most 100 rooms in all                          |
-| ~unwatch <room>~                    | stop watching a room added with ~watch~; waiting people are let in; the bot stays in the room      |
+| ~unwatch <room>~                    | stop watching a room added with ~watch~; waiting people go unchecked; the bot stays in the room    |
 | ~rename <room> <name>~ / ~off~      | set or clear a room's command name; saved in SQLite; wins over the file's ~name~                   |
 | ~summary [HH:MM / off / default]~   | show or set ~daily_summary~ (UTC); ~default~ goes back to the config file value                    |
 | ~summary now~                       | post the last 24 hours' summary to the log room now (here, when there is no log room)              |
 | ~maxpending [N / default]~          | show or set ~max_pending_per_room~                                                                 |
 | ~dryrun all [on / off / default]~   | show or set ~[bot] dry_run~ for every room; ~--dry-run~ still keeps it on                          |
-| ~version~                           | version, git revision, target and compiler of the build                                            |
+| ~version~                           | version, git revision, build time (UTC), target and compiler                                       |
 
 * The ~rooms~ overview
 ~rooms~ starts with the bot: its ID and profile name, the control and log room, ~dry run all~, ~max_pending_per_room~, ~daily_summary~ and how many of 100 rooms are watched. Then each watched room has a block:
@@ -125,6 +125,8 @@ lobby: 0 pending, 8 challenged, 5 passed, 1 timed out, 0 wrong answers, 2 left, 
 - Rooms added with ~watch~ stay after restarts and reloads. Their settings come from ~[defaults]~ and ~set~.
 - A ~[[room]]~ table in the config file for the same room wins over the saved one.
 - ~unwatch~ refuses rooms from the config file. Remove the table and reload instead.
+- Waiting people of an unwatched room stay on disk for 30 days. A ~watch~ in that time checks them
+  against the room history again, and removes the ones still overdue.
 - ~watch~ refuses the control room and the log room.
 - ~rename~ names any watched room. Names must be unique. ~off~ removes a name, even one from the config file.
 

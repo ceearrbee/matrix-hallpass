@@ -23,7 +23,7 @@ cargo build --release --locked      # or: just build
 #+end_src
 
 * The bot account
-1. Create a normal user account for the bot on your homeserver.
+1. Create a normal user account for the bot on your homeserver. It must log in with a password: a server that offers only OIDC login (Matrix Authentication Service, as on matrix.org) does not work.
 2. Turn off its rate limits. On Synapse:
    #+begin_src sh
    curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
@@ -60,7 +60,7 @@ Without ~store_passphrase~, the bot makes a random 64-character hex passphrase o
 matrix-hallpass setup
 # in a container (docker works the same way):
 podman run -it --rm -v matrix-hallpass-data:/data:Z \
-  ghcr.io/ceearrbee/matrix-hallpass:0.1.0 setup
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc1 setup
 #+end_src
 
 What it does:
@@ -87,10 +87,26 @@ systemctl daemon-reload && systemctl enable --now matrix-hallpass
 #+end_src
 The state directory is ~/var/lib/matrix-hallpass~ (on disk: ~/var/lib/private/matrix-hallpass~). The recovery key lands in ~recovery-key~ there.
 
+Before a schema migration the bot copies ~state.db~ to ~state.db.pre-v<N>~ (mode 0600) in the same directory. The copy holds user IDs past the 30-day retention; delete it once the new version runs well.
+
+To go back to the older build, restore that copy with the service stopped. Delete ~state.db-wal~ and ~state.db-shm~ first: a leftover WAL file holds the newer schema's pages and SQLite would replay them into the restored database.
+#+begin_src sh
+systemctl stop matrix-hallpass
+cd /var/lib/private/matrix-hallpass
+rm -f state.db-wal state.db-shm
+mv state.db state.db.v<N>   # keeps the newer database in case you return to it
+mv state.db.pre-v<N> state.db
+# install the older build (the one that wrote the copy), then:
+systemctl start matrix-hallpass
+#+end_src
+Joiners recorded since the migration are lost; pending users from before it return with a restart grace. In a container the files are in the ~matrix-hallpass-data~ volume: stop the unit, run the same ~rm~ and ~mv~ lines in the directory that ~podman volume mount matrix-hallpass-data~ prints (rootless: inside ~podman unshare~), then point ~Image=~ at the older tag.
+
+Memory grows with the members of the watched rooms: the bot keeps every member ID, about 60 bytes each. 100 rooms of 100,000 members take roughly 600 MB.
+
 Do not run ~setup~ as root for this unit. It would write the config and session files owned by root with mode 0600, and the unit's ~DynamicUser~ cannot read them. Use the ~password~ credential for the first login instead.
 
 * Run in a container
-The image is ~ghcr.io/ceearrbee/matrix-hallpass:0.1.0~. It is distroless, runs as user 65532, with a read-only root and no capabilities. State lives in the volume ~matrix-hallpass-data~ at ~/data~. ~just container~ builds ~localhost/matrix-hallpass:latest~; point ~Image=~ at it to use your own build.
+The image is ~ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc1~. It is distroless, runs as user 65532, with a read-only root and no capabilities. State lives in the volume ~matrix-hallpass-data~ at ~/data~. ~just container~ builds ~localhost/matrix-hallpass:latest~; point ~Image=~ at it to use your own build.
 
 1. Run the setup wizard (above) once. It writes ~/data/config.toml~ and prints the recovery key.
 2. Start the bot with the Podman Quadlet unit, which has the watchdog and the same restart rules. Copy [[file:../deploy/matrix-hallpass.container][deploy/matrix-hallpass.container]] to ~~/.config/containers/systemd/~. Comment out the ~Secret=~ line and the config ~Volume=~ line. Set ~Exec=--config /data/config.toml~. Then:
@@ -117,14 +133,14 @@ On a VPS, run ~loginctl enable-linger $USER~ once, so a rootless service keeps r
 - ~--check-config~ checks the config /and reads the secrets/, then exits. Credentials from ~LoadCredential=~ only exist inside the unit. Outside it, set ~CREDENTIALS_DIRECTORY~ to a directory that holds them.
 - ~--dry-run~ runs the bot without kicking or banning anyone. All actions are logged and recorded as dry run. Dry run posts no notices. When it ends for a room (a reload or ~set dry_run off~), people who never saw a notice get a new full time limit and a notice.
 - Only one copy of the bot may use a state directory (~<state>/lock~).
-- If writing to SQLite fails (disk full, a volume gone read-only), the bot exits with code 1 and systemd restarts it. It then reads the events again from the last saved position.
+- If writing to SQLite fails with a full disk or an I/O error, the bot exits with code 1 and systemd restarts it. It then reads the events again from the last saved position. A read-only volume or a permission error exits with code 2.
 
 | code | meaning                                                                          | restarted by the units |
 |------+----------------------------------------------------------------------------------+------------------------|
 |    0 | clean stop (SIGTERM or SIGINT, also during login)                                | no                     |
-|    1 | runtime error, a failed SQLite write, or a failed encryption setup               | yes                    |
+|    1 | runtime error, a failed SQLite write, or a network error in encryption setup     | yes                    |
 |    2 | you must fix something (see below)                                               | no                     |
-|    3 | the access token was revoked, or the account is locked, suspended or deactivated | no                     |
+|    3 | a revoked or rejected token, or a locked, suspended or deactivated account       | no                     |
 
 Exit code 2 means one of these:
 - bad arguments or config
@@ -132,6 +148,8 @@ Exit code 2 means one of these:
 - a second copy of the bot on the same state directory
 - a refused login
 - a ~state.db~ that is read-only or corrupt
+- the copy of ~state.db~ made before a schema upgrade failed: the disk is full, or the directory is read-only or not writable
+- the server refused encryption setup (a 4xx with an error code), a recovery key the account refuses, a rejected password, or a key backup already on the server
 - a ~state.db~ with a schema version this build cannot read: use a build that reads it, or delete the file and restart. Deleting it drops pending checks, passes, exemptions and per-room settings.
 - a saved session whose SDK store holds no device (run ~setup~)
 

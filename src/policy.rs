@@ -193,12 +193,16 @@ pub const DEFAULT_RETRY_AFTER_MS: u64 = 10_000;
 /// Longest wait honoured after a 429, in ms.
 pub const MAX_RETRY_AFTER_MS: u64 = 60_000;
 
-/// Wait before retrying a rate-limited removal: the server's `retry_after`
-/// (`DEFAULT_RETRY_AFTER_MS` if it gave none), clamped to 1 s..`MAX_RETRY_AFTER_MS`, plus
-/// `jitter_ms` (taken mod 1 s) so a raid's removals do not all retry in the same instant.
+/// A wait after a 429 in ms: the server's `retry_after` (`DEFAULT_RETRY_AFTER_MS` if it gave
+/// none), clamped to 1 s..`MAX_RETRY_AFTER_MS`.
+pub fn retry_wait_ms(retry_after_ms: Option<u64>) -> u64 {
+    retry_after_ms.unwrap_or(DEFAULT_RETRY_AFTER_MS).clamp(1_000, MAX_RETRY_AFTER_MS)
+}
+
+/// Wait before retrying a rate-limited removal: `retry_wait_ms` plus `jitter_ms` (taken mod
+/// 1 s) so a raid's removals do not all retry in the same instant.
 pub fn rate_limit_delay_ms(retry_after_ms: Option<u64>, jitter_ms: u32) -> i64 {
-    let wait = retry_after_ms.unwrap_or(DEFAULT_RETRY_AFTER_MS).clamp(1_000, MAX_RETRY_AFTER_MS);
-    i64::try_from(wait).unwrap_or(i64::MAX) + i64::from(jitter_ms % 1_000)
+    i64::try_from(retry_wait_ms(retry_after_ms)).unwrap_or(i64::MAX) + i64::from(jitter_ms % 1_000)
 }
 
 #[cfg(test)]

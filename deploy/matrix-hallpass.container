@@ -13,7 +13,7 @@ StartLimitIntervalSec=2h
 StartLimitBurst=15
 
 [Container]
-Image=ghcr.io/ceearrbee/matrix-hallpass:0.1.0
+Image=ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc1
 Exec=--config /etc/matrix-hallpass/config.toml
 Volume=matrix-hallpass-data:/data:Z
 Volume=%h/.config/matrix-hallpass/config.toml:/etc/matrix-hallpass/config.toml:ro,Z

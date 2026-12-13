@@ -14,6 +14,8 @@ device_name = "matrix-hallpass"
 # store_passphrase_file = "/etc/matrix-hallpass/credentials/store_passphrase"  # >= 16 chars;
 #   if omitted, a passphrase is auto-generated in <state_dir>/store-passphrase (mode 0600)
 # recovery_key_file = "/etc/matrix-hallpass/credentials/recovery_key"    # existing cross-signing only
+# allow_insecure_http = false   # true allows an http:// homeserver that is not localhost
+#   (a container network such as http://synapse:8008); traffic is then unencrypted
 
 [bot]
 # state_dir = "/var/lib/matrix-hallpass"   # default: $STATE_DIRECTORY, else ./data
@@ -22,7 +24,8 @@ command_prefix = ".hallpass"
 # control_room = "!control:example.org"
 # Audit trail (joins, passes, kicks, bans, setting changes). Can be Draupnir's management room.
 # log_room = "!log:example.org"
-# When true, commands run only in the control room or in the watched room they concern (no DMs).
+# When true, commands run only in the control room or in the watched room they concern (no DMs,
+# unless no control_room is set).
 admin_room_only = true
 # Can run every command and invite the bot. Room moderators (power level >=
 # command_power_level in the target room) can run commands for that room.
@@ -61,8 +64,9 @@ notify = true               # post a challenge notice on join
 # pass_template = "{user}: you're in, welcome!"   # posted after someone answers; default off
 redact_replies = false      # redact the joiner's answers once resolved
 redact_challenge = true     # redact the challenge notice once everyone in it is resolved
+# redact_on_removal = false  # redact a joiner's messages when someone else kicks or bans them
 kick_reason = "Did not complete the room check in time"
-# overflow_reason = "The room is busy, please try again later"   # default: kick_reason
+# overflow_reason = "The room is busy; try again later"   # the default; the joiners were never challenged
 ban_after = 0               # ban on the Nth removal within ban_window (0 = never ban, 1 = ban at once)
 ban_window = "24h"
 ban_reason = "Repeatedly failed the room check"

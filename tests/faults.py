@@ -71,10 +71,10 @@ admins = ["{self.ctx.admin.user}"]
 {rooms_toml}
 """)
 
-    def start(self, config="bot.toml"):
+    def start(self, config="bot.toml", extra_env=None):
         self.synced_before = self.log().count("first sync done") if os.path.exists(self.log_path) else 0
         self.logf = open(self.log_path, "ab")
-        self.proc = start_bot(self.ctx.bin, self.dir, self.logf, config)
+        self.proc = start_bot(self.ctx.bin, self.dir, self.logf, config, extra_env)
         return self.proc
 
     def log(self):
@@ -106,6 +106,14 @@ admins = ["{self.ctx.admin.user}"]
             for (user,) in db.execute("SELECT user_id FROM kicks WHERE room_id = ?", (room,)):
                 out[user] = out.get(user, 0) + 1
             return out
+        finally:
+            db.close()
+
+    def passed(self, room):
+        """Users with a `passed` row for the room in the bot's state.db."""
+        db = sqlite3.connect(f"file:{os.path.join(self.state, 'state.db')}?mode=ro", uri=True)
+        try:
+            return {u for (u,) in db.execute("SELECT user_id FROM passed WHERE room_id = ?", (room,))}
         finally:
             db.close()
 
@@ -511,6 +519,85 @@ def profile_gap(ctx):
     bot.stop()
 
 
+def room_scan(ctx):
+    """Joiners answer while the bot is down, behind a limited sync: one room scan finds them."""
+    n, timeout = 5, 60
+    bot = Bot(ctx, "roomscan")
+    room = bot.room("room")
+    bot.write_config(f'timeout = "{timeout}s"\n' + room_toml(room))
+    users = ctx.users("roomscan", n)
+    filler, = ctx.users("roomscan-filler", 1)
+    bot.start()
+    check("[roomscan] bot joins", bool(bot_joined(ctx, bot, [room])) and bot.wait_synced())
+    filler.join(room)
+    for u in users:
+        u.join(room)
+    watched = wait_for(lambda: all(f"{u.user}" in bot.log() for u in users), 20)
+    check("[roomscan] joiners watched", bool(watched))
+    bot.stop()
+    t_answer = time.time()
+    for u in users:
+        u.send(room, "hi")
+    # More than the 100-event timeline limit: the restart's sync is limited (a gap).
+    for i in range(120):
+        filler.send(room, f"filler {i}")
+    # "room scan done" is a debug line: this run sets its own filter, so E2E_RUST_LOG="" cannot hide it.
+    bot.start(extra_env={"RUST_LOG": "info,matrix_hallpass=debug"})
+    check("[roomscan] restart syncs", bool(bot.wait_synced()))
+    want = {u.user for u in users}
+    wait_for(lambda: want <= bot.passed(room), timeout + 30)
+    check("[roomscan] every joiner passed", want <= bot.passed(room), str(want - bot.passed(room)))
+    time.sleep(max(0, timeout + 15 - (time.time() - t_answer)))
+    check("[roomscan] every joiner stays", all(ctx.admin.membership(room, u.user) == "join" for u in users))
+    check("[roomscan] no kick recorded", not bot.kicks(room), str(bot.kicks(room)))
+    run = bot.log().split("SIGTERM")[-1]
+    check("[roomscan] one room scan", run.count("room scan done") == 1, str(run.count("room scan done")))
+    per_user = [line for line in run.splitlines() if "scan=true" in line and re.search(r"\bverify\b", line)]
+    check("[roomscan] no per-user history scan", not per_user, str(per_user[:3]))
+    check("[roomscan] no kicks", not bot_kicks(ctx.admin, room, bot.user))
+    bot.stop()
+
+
+def admin_features(ctx):
+    """A DM invite from an admin, redact_on_removal on a moderator kick, and `disable 1m`."""
+    bot = Bot(ctx, "features")
+    r_redact = bot.room("redact")
+    r_toggle = bot.room("toggle")
+    bot.write_config('timeout = "20s"\n' + room_toml(r_redact, mode="count", count=5, redact_on_removal=True)
+                     + room_toml(r_toggle))
+    spammer, early, late = ctx.users("features", 3)
+    bot.start()
+    check("[features] bot joins", bool(bot_joined(ctx, bot, [r_redact, r_toggle])) and bot.wait_synced())
+
+    # Admin DM: accepted (no control room), and `help` gets a reply there.
+    body = {"preset": "trusted_private_chat", "is_direct": True, "invite": [bot.user]}
+    dm = ctx.admin.req("POST", "/_matrix/client/v3/createRoom", body)[1]["room_id"]
+    check("[features] DM invite accepted", bool(wait_for(lambda: ctx.admin.membership(dm, bot.user) == "join", 30)))
+    ctx.admin.send(dm, ".hallpass help")
+    check("[features] DM help answered", bool(wait_for(lambda: notices(ctx.admin, dm, bot.user), 30)))
+
+    # A moderator's kick of a pending joiner redacts what they sent.
+    spammer.join(r_redact)
+    ids = [spammer.send(r_redact, f"spam {i}") for i in range(3)]
+    time.sleep(3)
+    ctx.admin.req("POST", f"/_matrix/client/v3/rooms/{ctx.admin.q(r_redact)}/kick",
+                  {"user_id": spammer.user, "reason": "spam"})
+    gone = lambda: all("redacted_because" in ctx.admin.event(r_redact, i).get("unsigned", {}) for i in ids)
+    check("[features] redact_on_removal redacts the joiner's messages", bool(wait_for(gone, 30)))
+
+    # `disable <room> 1m`: a joiner during the pause stays; one after it is kicked.
+    ctx.admin.send(dm, f".hallpass disable {r_toggle} 1m")
+    time.sleep(3)
+    t_off = time.time()
+    early.join(r_toggle)
+    time.sleep(max(0, 60 + 5 - (time.time() - t_off)))
+    late.join(r_toggle)
+    kicked = wait_for(lambda: ctx.admin.membership(r_toggle, late.user) == "leave", 20 + 30)
+    check("[features] checks back after disable 1m", bool(kicked))
+    check("[features] joiner during the pause stays", ctx.admin.membership(r_toggle, early.user) == "join")
+    check("[features] clean exit", bot.stop() == 0)
+
+
 def raid(ctx, name, override=False, n=60, log_room=False):
     """n joiners at once, every third one talks. Returns kick lateness (s) past each deadline.
 
@@ -692,13 +779,13 @@ def main():
         return not only or name in only
 
     if os.environ.get("E2E_RATELIMITS") == "default":
-        base = raid(ctx, "raid-limited") if want("raid") else None
+        # The default-limits raid posts audit lines to a log room, which share the rc_message budget.
+        base = raid(ctx, "raid-limited", log_room=True) if want("raid") else None
         over = raid(ctx, "raid-override", override=True) if want("raid") else None
-        logged = raid(ctx, "raid-logroom", log_room=True) if want("raid-logroom") else None
-        if logged:
-            print(f"[ratelimits] max past deadline with a log room: {max(logged):.1f}s", flush=True)
-            check("[ratelimits] with a log room every kick lands within 5 min of its deadline", max(logged) < 300,
-                  f"{max(logged):.1f}s")
+        if base:
+            print(f"[ratelimits] max past deadline with a log room: {max(base):.1f}s", flush=True)
+            check("[ratelimits] with a log room every kick lands within 5 min of its deadline", max(base) < 300,
+                  f"{max(base):.1f}s")
         if base and over:
             p95 = lambda xs: xs[int(len(xs) * 0.95)]
             print(f"[ratelimits] p95 past deadline: default limits {p95(base):.1f}s, with override {p95(over):.1f}s", flush=True)
@@ -707,7 +794,7 @@ def main():
         for name, fn in (("crash", crash_replay), ("config", bad_config), ("revoked", revoked_token), ("refresh", refresh_outage),
                          ("rostate", state_unwritable), ("profile", profile_gap), ("stop", lambda c: outage(c, "stop")),
                          ("pause", lambda c: outage(c, "pause")), ("raid", lambda c: raid(c, "raid-nolimits")),
-                         ("setup", setup_wizard)):
+                         ("setup", setup_wizard), ("roomscan", room_scan), ("features", admin_features)):
             if want(name):
                 try:
                     fn(ctx)

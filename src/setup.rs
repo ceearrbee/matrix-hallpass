@@ -164,7 +164,11 @@ fn render(a: &Answers) -> String {
          # and docs/configuration.org. Per-room settings can also be changed from Matrix:\n\
          # `.hallpass set <setting> <value>` (try `.hallpass help`).\n\n[matrix]\n",
     );
-    let _ = write!(t, "homeserver = {}\nuser_id = {}\n\n[bot]\n", quote(a.homeserver.as_str()), quote(a.user.as_str()));
+    let _ = write!(t, "homeserver = {}\nuser_id = {}\n", quote(a.homeserver.as_str()), quote(a.user.as_str()));
+    if config::check_homeserver(&a.homeserver, false).is_err() {
+        t.push_str("# Plain http, accepted during setup: only on a private network.\nallow_insecure_http = true\n");
+    }
+    t.push_str("\n[bot]\n");
     if let Some(dir) = &a.state_dir {
         let _ = writeln!(t, "state_dir = {}", quote(&dir.to_string_lossy()));
     }
@@ -525,9 +529,16 @@ async fn ask_homeserver<R: BufRead, W: Write>(io: &mut Io<R, W>) -> anyhow::Resu
         match found {
             Ok(c) => {
                 let url = c.homeserver();
-                if let Err(e) = config::check_homeserver(&url) {
-                    io.say(&format!("{e}"))?;
-                    continue;
+                if config::check_homeserver(&url, false).is_err() {
+                    let plain = url.scheme() == "http"
+                        && io.yes(
+                            &format!("{url} is plain http. Use it anyway (only on a private network, such as a container network)?"),
+                            false,
+                        )?;
+                    if !plain {
+                        io.say("The homeserver must use https.")?;
+                        continue;
+                    }
                 }
                 io.say(&format!("Homeserver: {url}"))?;
                 return Ok(url);
@@ -683,6 +694,10 @@ mod tests {
             assert!(cfg.policy_for(&b.rooms[0].id, None).exempt_invited);
             assert!(cfg.matrix.store_passphrase_file.is_none() && cfg.matrix.password_file.is_none());
         }
+        assert!(!cfg.matrix.allow_insecure_http);
+        let plain = Answers { homeserver: Url::parse("http://synapse:8008").unwrap(), ..answers() };
+        let cfg: Config = toml::from_str(&render_checked(&plain).unwrap()).unwrap();
+        assert!(cfg.matrix.allow_insecure_http, "a plain http server accepted in setup stays usable");
     }
 
     /// Dry run goes in each `[[room]]`, where `dryrun off` in Matrix can override it.

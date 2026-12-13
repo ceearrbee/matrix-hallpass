@@ -103,6 +103,8 @@ pub enum Ev {
     Invited {
         room: OwnedRoomId,
         inviter: Option<OwnedUserId>,
+        /// The invite asks for a direct chat (`is_direct` in the member event).
+        direct: bool,
     },
     /// The bot is no longer in a room (left, kicked, banned).
     BotLeft {
@@ -120,6 +122,12 @@ pub struct Batch {
     pub events: Vec<Ev>,
     /// The first sync of a fresh state: history, not live activity.
     pub initial: bool,
+}
+
+/// The `is_direct` field of an invite's member event.
+#[derive(Deserialize)]
+struct DirectFlag {
+    is_direct: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -181,24 +189,7 @@ fn parse_tombstone(room: &OwnedRoomId, m: &Minimal<'_>) -> Option<Ev> {
     Some(Ev::Tombstone { room: room.clone(), replacement })
 }
 
-fn parse_member(
-    room: &OwnedRoomId,
-    json: &str,
-    from_gap: bool,
-    pre_existing: bool,
-    state_bot_joined: bool,
-) -> Option<MemberEv> {
-    let m: Minimal<'_> = serde_json::from_str(json).ok()?;
-    parse_member_from_minimal(room, &m, from_gap, pre_existing, state_bot_joined)
-}
-
-fn parse_member_from_minimal(
-    room: &OwnedRoomId,
-    m: &Minimal<'_>,
-    from_gap: bool,
-    pre_existing: bool,
-    state_bot_joined: bool,
-) -> Option<MemberEv> {
+fn parse_member(room: &OwnedRoomId, m: &Minimal<'_>, from_gap: bool, pre_existing: bool) -> Option<MemberEv> {
     if m.ty != "m.room.member" {
         return None;
     }
@@ -219,7 +210,7 @@ fn parse_member_from_minimal(
         ts: m.origin_server_ts.unwrap_or(0),
         from_gap,
         pre_existing,
-        state_bot_joined,
+        state_bot_joined: false,
         displayname,
     })
 }
@@ -231,9 +222,7 @@ fn timeline_event(room: &OwnedRoomId, ev: &TimelineEvent, pre_existing: bool) ->
     // The SDK corrects timestamps it detects as malicious; prefer its value.
     let ts = ev.timestamp.map_or(m.origin_server_ts.unwrap_or(0), |t| i64::from(t.0));
     match &*m.ty {
-        "m.room.member" if m.state_key.is_some() => {
-            parse_member(room, json, false, pre_existing, false).map(Ev::Member)
-        }
+        "m.room.member" if m.state_key.is_some() => parse_member(room, &m, false, pre_existing).map(Ev::Member),
         "m.room.power_levels" if m.state_key.as_deref() == Some("") => Some(Ev::PowerLevels { room: room.clone() }),
         "m.room.join_rules" if m.state_key.as_deref() == Some("") => Some(Ev::JoinRules { room: room.clone() }),
         "m.room.tombstone" if m.state_key.as_deref() == Some("") => parse_tombstone(room, &m),
@@ -315,7 +304,7 @@ fn joined_room(room: &OwnedRoomId, update: &JoinedRoomUpdate, bot: &UserId, out:
         }
         match &*m.ty {
             "m.room.member" => {
-                if let Some(member) = parse_member_from_minimal(room, &m, true, state_pre_existing, false) {
+                if let Some(member) = parse_member(room, &m, true, state_pre_existing) {
                     if member.user == bot
                         && member.membership == Membership::Join
                         && member.prev != Some(Membership::Join)
@@ -345,6 +334,22 @@ fn joined_room(room: &OwnedRoomId, update: &JoinedRoomUpdate, bot: &UserId, out:
     }
 }
 
+/// The inviter and `is_direct` of the bot's member event among an invite's stripped state.
+/// The last one counts: the inviting server supplies the rest of the stripped state, and
+/// Synapse appends the invite event it checked after it.
+fn invite_info<'a>(raws: impl Iterator<Item = &'a str>, bot: &UserId) -> (Option<OwnedUserId>, bool) {
+    let invite_ev = raws
+        .filter_map(|raw| serde_json::from_str::<Minimal<'_>>(raw).ok())
+        .filter(|m| m.ty == "m.room.member" && m.state_key.as_deref() == Some(bot.as_str()))
+        .last();
+    let direct = invite_ev
+        .as_ref()
+        .and_then(|m| m.content)
+        .and_then(|c| serde_json::from_str::<DirectFlag>(c.get()).ok())
+        .is_some_and(|d| d.is_direct == Some(true));
+    (invite_ev.and_then(|m| m.sender), direct)
+}
+
 /// Convert a sync response, keeping per-room event order.
 pub fn convert(resp: &SyncResponse, bot: &UserId, initial: bool) -> Batch {
     let mut events = Vec::new();
@@ -352,11 +357,8 @@ pub fn convert(resp: &SyncResponse, bot: &UserId, initial: bool) -> Batch {
         joined_room(room, update, bot, &mut events);
     }
     for (room, invite) in &resp.rooms.invited {
-        let inviter = invite.invite_state.events.iter().find_map(|raw| {
-            let m: Minimal<'_> = serde_json::from_str(raw.json().get()).ok()?;
-            (m.ty == "m.room.member" && m.state_key.as_deref() == Some(bot.as_str())).then_some(m.sender?)
-        });
-        events.push(Ev::Invited { room: room.clone(), inviter });
+        let (inviter, direct) = invite_info(invite.invite_state.events.iter().map(|raw| raw.json().get()), bot);
+        events.push(Ev::Invited { room: room.clone(), inviter, direct });
     }
     for room in resp.rooms.left.keys() {
         events.push(Ev::BotLeft { room: room.clone() });
@@ -366,6 +368,30 @@ pub fn convert(resp: &SyncResponse, bot: &UserId, initial: bool) -> Batch {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invite_info_reads_inviter_and_is_direct() {
+        let bot: &UserId = "@bot:x".try_into().unwrap();
+        let member = |key: &str, direct: &str| {
+            format!(
+                r#"{{"type":"m.room.member","sender":"@a:x","state_key":"{key}","content":{{"membership":"invite"{direct}}}}}"#
+            )
+        };
+        let (dm, other, plain) =
+            (member("@bot:x", r#","is_direct":true"#), member("@c:x", r#","is_direct":true"#), member("@bot:x", ""));
+        assert_eq!(
+            invite_info([other.as_str(), dm.as_str()].into_iter(), bot),
+            (Some("@a:x".try_into().unwrap()), true)
+        );
+        assert!(!invite_info([other.as_str(), plain.as_str()].into_iter(), bot).1);
+        // A forged member event from the inviting server comes before the real invite.
+        let forged = member("@bot:x", r#","is_direct":true"#).replace("@a:x", "@admin:x");
+        assert_eq!(
+            invite_info([forged.as_str(), plain.as_str()].into_iter(), bot),
+            (Some("@a:x".try_into().unwrap()), false)
+        );
+        assert_eq!(invite_info(["junk"].into_iter(), bot), (None, false));
+    }
+
     use super::*;
     use matrix_sdk::ruma::RoomId;
     use matrix_sdk::ruma::serde::Raw;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Build facts for `version`: the revision, the target and the compiler.
+//! Build facts for `version`: the revision, the build time, the target and the compiler.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -22,8 +22,26 @@ fn revision() -> String {
     if dirty { format!("{head}-dirty") } else { head }
 }
 
+/// Build time as `YYYY-MM-DD HH:MM UTC` from the system `date` (GNU `-d`, else BSD `-r`):
+/// `SOURCE_DATE_EPOCH` if set (reproducible builds), else now; `unknown` without a `date`. It
+/// changes only when build.rs reruns, i.e. when the sources change.
+fn build_time() -> String {
+    let epoch = std::env::var("SOURCE_DATE_EPOCH").ok();
+    let secs = epoch.as_deref().and_then(|s| s.trim().parse::<u64>().ok());
+    if epoch.is_some() && secs.is_none() {
+        println!("cargo:warning=SOURCE_DATE_EPOCH is not a number of seconds; the build time is now");
+    }
+    let date = |args: &[&str]| output(Command::new("date").arg("-u").args(args).arg("+%Y-%m-%d %H:%M UTC"));
+    match secs {
+        Some(s) => date(&["-d", &format!("@{s}")]).or_else(|| date(&["-r", &s.to_string()])),
+        None => date(&[]),
+    }
+    .unwrap_or_else(|| "unknown".to_owned())
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=HALLPASS_REVISION");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-changed=build.rs");
     // Edits to the sources change `-dirty`.
     println!("cargo:rerun-if-changed=src");
@@ -46,6 +64,7 @@ fn main() {
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     let rustc = output(Command::new(rustc).arg("--version")).unwrap_or_else(|| "rustc unknown".to_owned());
     println!("cargo:rustc-env=HALLPASS_BUILD_REVISION={}", revision());
+    println!("cargo:rustc-env=HALLPASS_BUILD_TIME={}", build_time());
     println!("cargo:rustc-env=HALLPASS_BUILD_TARGET={target}");
     println!("cargo:rustc-env=HALLPASS_BUILD_RUSTC={rustc}");
 }

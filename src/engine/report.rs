@@ -34,7 +34,7 @@ pub(super) fn format_policy_lines(header: &str, p: &Policy, o: &PolicyLayer) -> 
         format!("pass_template = {}{}", p.pass_template.as_deref().unwrap_or("(off)"), mark(o.pass_template.is_some())),
         format!(
             "overflow_reason = {}{}",
-            p.overflow_reason.as_deref().unwrap_or("(same as kick_reason)"),
+            p.overflow_reason.as_deref().unwrap_or(crate::config::OVERFLOW_REASON),
             mark(o.overflow_reason.is_some())
         ),
         format!("redact_replies = {}{}", p.redact_replies, mark(o.redact_replies.is_some())),

@@ -16,6 +16,8 @@ COPY deploy/about.toml deploy/about.hbs ./deploy/
 COPY src ./src
 # .git is not copied, so build.rs takes the revision for `version` from here (12 chars).
 ARG REVISION=unknown
+# The commit time, so `version` shows the same build time on every rebuild; unset = now.
+ARG SOURCE_DATE_EPOCH
 # Strip the build path from panic messages, as release.yml does.
 RUN HALLPASS_REVISION="$(printf %.12s "$REVISION")" RUSTFLAGS="--remap-path-prefix=/src=." \
     cargo build --release --locked \
@@ -23,7 +25,7 @@ RUN HALLPASS_REVISION="$(printf %.12s "$REVISION")" RUSTFLAGS="--remap-path-pref
     && mkdir -p /data-skel
 
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cc66d222f0a7ec996b78a99fe76a969bc80b539a5016ad866c14d1949bc6d0ab
-ARG VERSION=0.1.0
+ARG VERSION=0.1.1-rc1
 ARG REVISION=unknown
 ARG SOURCE=https://github.com/ceearrbee/matrix-hallpass
 LABEL org.opencontainers.image.title="matrix-hallpass" \

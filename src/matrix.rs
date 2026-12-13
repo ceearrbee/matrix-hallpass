@@ -711,14 +711,15 @@ pub async fn ensure_recovery(
             // is not reported later as a lost key.
             bootstrap_cross_signing(client, user, password).await?;
             before_enable()?;
-            let key = zeroize::Zeroizing::new(recovery.enable().await.map_err(enable_error)?);
+            let key =
+                zeroize::Zeroizing::new(recovery.enable().await.map_err(|e| setup_error(e, "enabling recovery"))?);
             Ok(Recovery::Created(key))
         }
     }
 }
 
 /// A recovery key the account refuses (malformed, wrong, or no secret storage to open) fails
-/// the same way on every restart. Network and server errors may pass.
+/// the same way on every restart. Network, server and other 4xx errors may pass.
 fn recovery_error(e: matrix_sdk::encryption::recovery::RecoveryError) -> anyhow::Error {
     use matrix_sdk::encryption::recovery::RecoveryError;
     use matrix_sdk::encryption::secret_storage::SecretStorageError as S;
@@ -730,40 +731,30 @@ fn recovery_error(e: matrix_sdk::encryption::recovery::RecoveryError) -> anyhow:
     if refused { unrecoverable(e) } else { e }
 }
 
-/// A 4xx with a Matrix `errcode` (not a timeout or rate limit) comes again on every restart.
-/// A 4xx page from a proxy or firewall has no `errcode` and may pass.
-fn is_client_rejection(e: &matrix_sdk::Error) -> bool {
-    e.as_client_api_error().is_some_and(|api| {
-        let status = api.status_code.as_u16();
-        api.error_kind().is_some() && (400..500).contains(&status) && status != 408 && status != 429
-    })
-}
-
-/// A password the homeserver rejects for cross-signing is rejected again on a restart.
-fn cross_signing_error(e: matrix_sdk::Error) -> anyhow::Error {
-    let refused = !is_account_failure(&e)
-        && (e.as_uiaa_response().is_some_and(|info| info.auth_error.is_some()) || is_client_rejection(&e));
-    let e = anyhow::Error::new(e).context("setting up cross-signing with the password");
-    if refused { unrecoverable(e) } else { e }
-}
-
-/// Cross-signing setup failed without asking for the password: a 4xx repeats, network and 5xx may pass.
-fn cross_signing_setup_error(e: matrix_sdk::Error) -> anyhow::Error {
-    let refused = is_client_rejection(&e) && !is_account_failure(&e);
-    let e = anyhow::Error::new(e).context("setting up cross-signing");
-    if refused { unrecoverable(e) } else { e }
-}
-
-/// Turning recovery on failed. A server backup that already exists, or a 4xx, repeats on
-/// every restart; network and 5xx errors may pass.
-fn enable_error(e: matrix_sdk::encryption::recovery::RecoveryError) -> anyhow::Error {
-    use matrix_sdk::encryption::recovery::RecoveryError;
-    let refused = match &e {
-        RecoveryError::BackupExistsOnServer => true,
-        RecoveryError::Sdk(sdk) => is_client_rejection(sdk) && !is_account_failure(sdk),
-        RecoveryError::SecretStorage(_) => false,
+/// A setup error that is not about the recovery key, `unrecoverable` (exit 2) when a restart
+/// would meet it again: a 4xx with a Matrix `errcode` (not a timeout, rate limit or account
+/// failure; a proxy's 4xx page has none), a rejected UIA password, or a server backup that
+/// exists. Network and 5xx errors may pass.
+fn setup_error(e: impl Into<anyhow::Error>, context: &'static str) -> anyhow::Error {
+    use matrix_sdk::encryption::recovery::RecoveryError as R;
+    let rejected = |e: &matrix_sdk::Error| {
+        !is_account_failure(e)
+            && (e.as_uiaa_response().is_some_and(|info| info.auth_error.is_some())
+                || e.as_client_api_error().is_some_and(|api| {
+                    let status = api.status_code.as_u16();
+                    api.error_kind().is_some() && (400..500).contains(&status) && status != 408 && status != 429
+                }))
     };
-    let e = anyhow::Error::new(e).context("enabling recovery");
+    let e = e.into();
+    let refused = e.chain().any(|c| {
+        c.downcast_ref::<matrix_sdk::Error>().is_some_and(rejected)
+            || match c.downcast_ref::<R>() {
+                Some(R::BackupExistsOnServer) => true,
+                Some(R::Sdk(sdk)) => rejected(sdk),
+                _ => false,
+            }
+    });
+    let e = e.context(context);
     if refused { unrecoverable(e) } else { e }
 }
 
@@ -925,14 +916,16 @@ async fn bootstrap_cross_signing(
         return Ok(());
     };
     let Some(info) = e.as_uiaa_response() else {
-        return Err(cross_signing_setup_error(e));
+        return Err(setup_error(e, "setting up cross-signing"));
     };
     let pw = password()
         .map_err(|e| unrecoverable(e.context("the homeserver wants the password to set up cross-signing")))?;
     let mut auth =
         uiaa::Password::new(UserIdentifier::Matrix(MatrixUserIdentifier::new(user.to_string())), pw.to_string());
     auth.session = info.session.clone();
-    enc.bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth))).await.map_err(cross_signing_error)?;
+    enc.bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth)))
+        .await
+        .map_err(|e| setup_error(e, "setting up cross-signing with the password"))?;
     tracing::info!("cross-signing set up");
     Ok(())
 }
@@ -974,43 +967,54 @@ mod tests {
         assert!(!is_unrecoverable(&recovery_error(server_down)));
     }
 
+    /// `recover()` retries on any 4xx: only a key the account refuses is permanent there.
+    #[test]
+    fn a_4xx_while_recovering_with_the_key_is_not_permanent() {
+        use crate::actions::test_sdk_error;
+        use matrix_sdk::encryption::recovery::RecoveryError;
+        let unrecognized = r#"{"errcode":"M_UNRECOGNIZED","error":"Unrecognized request"}"#;
+        assert!(!is_unrecoverable(&recovery_error(RecoveryError::Sdk(test_sdk_error(404, unrecognized)))));
+        let forbidden = r#"{"errcode":"M_FORBIDDEN","error":"nope"}"#;
+        assert!(!is_unrecoverable(&recovery_error(RecoveryError::Sdk(test_sdk_error(403, forbidden)))));
+    }
+
     #[test]
     fn a_rejected_cross_signing_password_is_unrecoverable() {
         use crate::actions::test_sdk_error;
         let flows = r#""flows":[{"stages":["m.login.password"]}],"session":"s""#;
         let wrong = format!(r#"{{"errcode":"M_FORBIDDEN","error":"Invalid password",{flows}}}"#);
-        assert!(is_unrecoverable(&cross_signing_error(test_sdk_error(401, &wrong))));
+        assert!(is_unrecoverable(&setup_error(test_sdk_error(401, &wrong), "x")));
         let forbidden = r#"{"errcode":"M_FORBIDDEN","error":"nope"}"#;
-        assert!(is_unrecoverable(&cross_signing_error(test_sdk_error(403, forbidden))));
-        assert!(!is_unrecoverable(&cross_signing_error(test_sdk_error(503, "{}"))));
+        assert!(is_unrecoverable(&setup_error(test_sdk_error(403, forbidden), "x")));
+        assert!(!is_unrecoverable(&setup_error(test_sdk_error(503, "{}"), "x")));
         let limited = r#"{"errcode":"M_LIMIT_EXCEEDED","error":"slow down","retry_after_ms":1000}"#;
-        assert!(!is_unrecoverable(&cross_signing_error(test_sdk_error(429, limited))));
+        assert!(!is_unrecoverable(&setup_error(test_sdk_error(429, limited), "x")));
     }
 
     #[test]
     fn enabling_recovery_fails_for_good_on_a_server_backup_or_a_4xx() {
         use crate::actions::test_sdk_error;
         use matrix_sdk::encryption::recovery::RecoveryError;
-        assert!(is_unrecoverable(&enable_error(RecoveryError::BackupExistsOnServer)));
+        assert!(is_unrecoverable(&setup_error(RecoveryError::BackupExistsOnServer, "x")));
         let forbidden = r#"{"errcode":"M_FORBIDDEN","error":"nope"}"#;
-        assert!(is_unrecoverable(&enable_error(RecoveryError::Sdk(test_sdk_error(403, forbidden)))));
-        assert!(!is_unrecoverable(&enable_error(RecoveryError::Sdk(test_sdk_error(502, "")))));
+        assert!(is_unrecoverable(&setup_error(RecoveryError::Sdk(test_sdk_error(403, forbidden)), "x")));
+        assert!(!is_unrecoverable(&setup_error(RecoveryError::Sdk(test_sdk_error(502, "")), "x")));
         let limited = r#"{"errcode":"M_LIMIT_EXCEEDED","error":"slow down"}"#;
-        assert!(!is_unrecoverable(&enable_error(RecoveryError::Sdk(test_sdk_error(429, limited)))));
+        assert!(!is_unrecoverable(&setup_error(RecoveryError::Sdk(test_sdk_error(429, limited)), "x")));
     }
 
     #[test]
     fn a_4xx_from_cross_signing_setup_is_unrecoverable() {
         use crate::actions::test_sdk_error;
         let bad = r#"{"errcode":"M_INVALID_PARAM","error":"x"}"#;
-        assert!(is_unrecoverable(&cross_signing_setup_error(test_sdk_error(400, bad))));
-        assert!(!is_unrecoverable(&cross_signing_setup_error(test_sdk_error(500, "{}"))));
+        assert!(is_unrecoverable(&setup_error(test_sdk_error(400, bad), "x")));
+        assert!(!is_unrecoverable(&setup_error(test_sdk_error(500, "{}"), "x")));
         let limited = r#"{"errcode":"M_LIMIT_EXCEEDED","error":"slow down"}"#;
-        assert!(!is_unrecoverable(&cross_signing_setup_error(test_sdk_error(429, limited))));
-        assert!(!is_unrecoverable(&cross_signing_setup_error(test_sdk_error(408, "{}"))));
+        assert!(!is_unrecoverable(&setup_error(test_sdk_error(429, limited), "x")));
+        assert!(!is_unrecoverable(&setup_error(test_sdk_error(408, "{}"), "x")));
         // A proxy's own 4xx page has no errcode; the homeserver did not refuse anything.
-        assert!(!is_unrecoverable(&cross_signing_setup_error(test_sdk_error(404, "<html>not found</html>"))));
-        assert!(!is_unrecoverable(&cross_signing_setup_error(test_sdk_error(403, ""))));
+        assert!(!is_unrecoverable(&setup_error(test_sdk_error(404, "<html>not found</html>"), "x")));
+        assert!(!is_unrecoverable(&setup_error(test_sdk_error(403, ""), "x")));
     }
 
     fn refresh_error(status: u16, body: &str) -> RefreshTokenError {
@@ -1029,14 +1033,13 @@ mod tests {
         use matrix_sdk::encryption::recovery::RecoveryError;
         let refresh =
             |status, body| matrix_sdk::Error::Http(Box::new(HttpError::RefreshToken(refresh_error(status, body))));
-        let e = enable_error(RecoveryError::Sdk(refresh(401, UNKNOWN_TOKEN)));
+        let e = setup_error(RecoveryError::Sdk(refresh(401, UNKNOWN_TOKEN)), "x");
         assert!(has_account_failure(&e) && !is_unrecoverable(&e));
-        let e = cross_signing_setup_error(crate::actions::test_sdk_error(401, UNKNOWN_TOKEN));
+        let e = setup_error(crate::actions::test_sdk_error(401, UNKNOWN_TOKEN), "x");
         assert!(has_account_failure(&e) && !is_unrecoverable(&e));
-        let e = enable_error(RecoveryError::Sdk(refresh(502, "")));
+        let e = setup_error(RecoveryError::Sdk(refresh(502, "")), "x");
         assert!(!has_account_failure(&e) && !is_unrecoverable(&e));
-        let e =
-            cross_signing_setup_error(crate::actions::test_sdk_error(403, r#"{"errcode":"M_FORBIDDEN","error":"x"}"#));
+        let e = setup_error(crate::actions::test_sdk_error(403, r#"{"errcode":"M_FORBIDDEN","error":"x"}"#), "x");
         assert!(!has_account_failure(&e) && is_unrecoverable(&e));
     }
 

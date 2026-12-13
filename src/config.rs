@@ -14,6 +14,10 @@ use url::Url;
 
 use crate::duration::Human;
 
+/// Kick reason for overflow removals when `overflow_reason` is unset: those joiners
+/// were never challenged, so the timeout text would be wrong.
+pub const OVERFLOW_REASON: &str = "The room is busy; try again later";
+
 // Bounds. Commands are reachable by room moderators, so every value is bounded.
 pub const MIN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(7 * 86_400);
@@ -21,9 +25,10 @@ pub const MAX_COUNT: u32 = 100;
 pub const MAX_ATTEMPTS: u32 = 100;
 pub const MAX_PHRASE_LEN: usize = 200;
 pub const MAX_TEMPLATE_LEN: usize = 2000;
-/// `{user}` uses in `pass_template`. With 2000 bytes and IDs up to 255 bytes, one message for
-/// one user stays far under the 64 KiB event limit (`welcome_chunk_len` fits the rest).
-pub const MAX_PASS_USER_USES: usize = 8;
+/// `{user}` uses in `notice_template` and `pass_template`. With 2000 bytes and IDs up to 255
+/// bytes, one message for one user stays far under the 64 KiB event limit (`welcome_chunk_len`
+/// and `notice_chunk_len` fit the rest).
+pub const MAX_USER_USES: usize = 8;
 pub const MAX_REASON_LEN: usize = 500;
 /// The bot's display name in a room (`nick`).
 pub const MAX_NICK_LEN: usize = 64;
@@ -205,7 +210,7 @@ pub struct Policy {
     /// Redact a pending joiner's messages when someone else kicks or bans them.
     pub redact_on_removal: bool,
     pub kick_reason: String,
-    /// The reason for removals while the room is over `max_pending_per_room`; `None` = `kick_reason`.
+    /// The reason for removals while the room is over `max_pending_per_room`; `None` = `config::OVERFLOW_REASON`.
     pub overflow_reason: Option<String>,
     pub ban_after: u32,
     pub ban_window: Duration,
@@ -331,8 +336,10 @@ impl Policy {
                 return Err(format!("{name} is longer than {MAX_TEMPLATE_LEN} bytes"));
             }
         }
-        if self.pass_template.as_ref().is_some_and(|t| t.matches("{user}").count() > MAX_PASS_USER_USES) {
-            return Err(format!("pass_template uses {{user}} more than {MAX_PASS_USER_USES} times"));
+        for (name, t) in [("notice_template", &self.notice_template), ("pass_template", &self.pass_template)] {
+            if t.as_ref().is_some_and(|t| t.matches("{user}").count() > MAX_USER_USES) {
+                return Err(format!("{name} uses {{user}} more than {MAX_USER_USES} times"));
+            }
         }
         let overflow_len = self.overflow_reason.as_ref().map_or(0, String::len);
         if self.kick_reason.len() > MAX_REASON_LEN
@@ -414,6 +421,10 @@ pub struct MatrixConfig {
     /// `$CREDENTIALS_DIRECTORY/recovery_key` if present.
     #[serde(default)]
     pub recovery_key_file: Option<PathBuf>,
+    /// Allow an `http://` homeserver that is not localhost, such as `http://synapse:8008`
+    /// on a container network. The password and tokens then cross that network unencrypted.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 fn default_device_name() -> String {
@@ -672,7 +683,7 @@ impl Config {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         use anyhow::bail;
-        check_homeserver(&self.matrix.homeserver)?;
+        check_homeserver(&self.matrix.homeserver, self.matrix.allow_insecure_http)?;
         let p = &self.bot.command_prefix;
         if p.is_empty() || p.len() > MAX_PREFIX_LEN || p.chars().any(char::is_whitespace) {
             bail!("bot.command_prefix must be 1-{MAX_PREFIX_LEN} characters with no spaces");
@@ -798,6 +809,12 @@ impl Config {
         if self.bot.admins.is_empty() {
             out.push("bot.admins is empty: only room moderators can run commands, and invites are refused".to_owned());
         }
+        if check_homeserver(&self.matrix.homeserver, false).is_err() {
+            out.push(format!(
+                "matrix.homeserver {} is plain http (allow_insecure_http): the password and tokens are not encrypted",
+                self.matrix.homeserver
+            ));
+        }
         out
     }
 
@@ -849,12 +866,16 @@ impl Config {
     }
 }
 
-/// The homeserver must use https (http only for localhost).
-pub fn check_homeserver(url: &Url) -> anyhow::Result<()> {
+/// The homeserver must use https; http only for localhost, or anywhere with `insecure`
+/// (`matrix.allow_insecure_http`).
+pub fn check_homeserver(url: &Url, insecure: bool) -> anyhow::Result<()> {
     let host = url.host_str().unwrap_or_default();
     let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
-        anyhow::bail!("matrix.homeserver must use https (http is allowed only for localhost)");
+    if url.scheme() != "https" && !(url.scheme() == "http" && (loopback || insecure)) {
+        anyhow::bail!(
+            "matrix.homeserver must use https (http is allowed for localhost, or anywhere with \
+             allow_insecure_http = true in [matrix])"
+        );
     }
     Ok(())
 }
@@ -939,6 +960,13 @@ admins = ["@admin:example.org"]
         assert!(toml::from_str::<Config>(&http).unwrap().validate().is_err());
         let local = BASE.replace("https://matrix.example.org", "http://localhost:8008");
         toml::from_str::<Config>(&local).unwrap().validate().unwrap();
+        let allowed = BASE.replace(
+            "homeserver = \"https://matrix.example.org\"",
+            "homeserver = \"http://synapse:8008\"\nallow_insecure_http = true",
+        );
+        let c = toml::from_str::<Config>(&allowed).unwrap();
+        c.validate().unwrap();
+        assert!(c.warnings().iter().any(|w| w.contains("plain http")), "{:?}", c.warnings());
 
         let phrase = format!("{BASE}\n[[room]]\nid = \"!a:example.org\"\nmode = \"phrase\"\n");
         assert!(toml::from_str::<Config>(&phrase).unwrap().validate().is_err());
@@ -951,11 +979,15 @@ admins = ["@admin:example.org"]
     }
 
     #[test]
-    fn pass_template_bounds_user_uses() {
-        let with = |n: usize| Policy { pass_template: Some("{user} ".repeat(n)), ..Policy::default() };
-        assert!(with(MAX_PASS_USER_USES).validate().is_ok());
-        let err = with(MAX_PASS_USER_USES + 1).validate().unwrap_err();
+    fn templates_bound_user_uses() {
+        let pass = |n: usize| Policy { pass_template: Some("{user} ".repeat(n)), ..Policy::default() };
+        assert!(pass(MAX_USER_USES).validate().is_ok());
+        let err = pass(MAX_USER_USES + 1).validate().unwrap_err();
         assert!(err.contains("pass_template"), "{err}");
+        let notice = |n: usize| Policy { notice_template: Some("{user} ".repeat(n)), ..Policy::default() };
+        assert!(notice(MAX_USER_USES).validate().is_ok());
+        let err = notice(MAX_USER_USES + 1).validate().unwrap_err();
+        assert!(err.contains("notice_template"), "{err}");
     }
 
     #[test]

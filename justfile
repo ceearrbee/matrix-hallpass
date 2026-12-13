@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Development tasks.
 
+# Personal recipes (gitignored), e.g. `deploy` for the VPS.
+import? "local.just"
+
 default: check
 
 # Format check, lints, tests, dependency policy.

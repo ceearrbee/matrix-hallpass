@@ -52,6 +52,8 @@ In an invite-only room (~join_rule~ is ~invite~ or ~knock~), set ~exempt_invited
 * Restarts and missed events
 hallpass runs a deadline only after it has handled a sync that started after that deadline. After a crash it re-reads events from its last saved sync position before it runs any deadline.
 
+When a sync skips events (a gap) or the bot starts with users pending, it reads the room history for them. One scan per room covers up to 50 pending users, earliest deadline first, and reads at most 10 pages of 100 events. When a sync gap arrives during a scan, what the scan found still counts. A room starts at most one scan per 30 seconds, and only one scan runs at a time across all rooms, on its own request slot, so scans never hold up kicks or deadline checks. A user the scan could not finish, or whose deadline comes first, is checked again on their own at their deadline.
+
 It ignores ~origin_server_ts~ on live events. A remote server can set that to any value.
 
 hallpass lets a user in when it can't check them: after a database read error at join time, or for a join it first sees more than 1 hour late.
@@ -83,6 +85,7 @@ hallpass writes each sync batch and the new sync position in one transaction. On
 - A member event without ~prev_content~ counts as a join. A profile change from a server that leaves it out would check a member again. This has not been seen on Synapse.
 - ~exempt_invited~ needs Synapse's non-standard ~unsigned.prev_sender~. On other homeservers it does nothing, with no warning.
 - During catch-up, commands with a server timestamp more than 5 minutes old are dropped. This is the one place the bot trusts a server timestamp, and it only affects allowed senders.
+- A raid that arrives with sync gaps costs one history read per joiner the room scan did not reach: up to 10 pages each, two reads for some after a later gap, 4 at a time. The room scan reaches 50 joiners per 30 seconds.
 - In ~code~ mode, a raid of more than about 50 joiners within 2 seconds means later joiners see their notice late. Code notices are capped at 2 per room every 2 seconds.
 - Only tested on Synapse. Load tests: 4000 joiners on a local Synapse with rate limits off, and 60-joiner raids (40 silent) with Synapse's default limits. In those raids, kicks landed 39 to 41 seconds after the deadline at the median, and up to about 3 minutes at most. With the rate-limit override, they landed within 0.2 seconds. Not tested with rooms of 100,000 members or over long runs.
 - On a homeserver you do not run, such as matrix.org, you cannot turn off rate limits for the bot. Kicks in a raid go at the server's rate: with Synapse defaults, about one every 5 seconds after the first 10. A lower ~max_pending_per_room~ and ~ban_after = 1~ cut the number of requests.

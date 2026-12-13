@@ -10,12 +10,13 @@ The config is one TOML file. [[file:../config.example.toml][config.example.toml]
 * ~[matrix]~: the bot's account
 | key                     | default                                   | notes                                                                   |
 |-------------------------+-------------------------------------------+-------------------------------------------------------------------------|
-| ~homeserver~            | required                                  | https only (http only for localhost)                                    |
+| ~homeserver~            | required                                  | https only (http only for localhost, or with ~allow_insecure_http~)     |
 | ~user_id~               | required                                  | the bot's Matrix ID                                                     |
 | ~device_name~           | ~matrix-hallpass~                         | 1 to 100 bytes                                                          |
 | ~password_file~         | ~$CREDENTIALS_DIRECTORY/password~         | first login only                                                        |
 | ~store_passphrase_file~ | ~$CREDENTIALS_DIRECTORY/store_passphrase~ | optional; at least 16 characters; made for you if left out              |
 | ~recovery_key_file~     | ~$CREDENTIALS_DIRECTORY/recovery_key~     | used if present; only for an account that already has cross-signing     |
+| ~allow_insecure_http~   | ~false~                                   | allow an ~http://~ homeserver anywhere, e.g. ~http://synapse:8008~ on a container network; the password and tokens cross it unencrypted, and the service log warns at start |
 
 See [[file:install.org][install.org]], section "Secrets", for file permissions.
 
@@ -26,7 +27,7 @@ See [[file:install.org][install.org]], section "Secrets", for file permissions.
 | ~command_prefix~       | ~.hallpass~                    | 1 to 16 bytes, no spaces                                                               |
 | ~control_room~         | none                           | private room for operators; commands there must name the room; cannot be watched       |
 | ~log_room~             | none                           | gets the record of what the bot did; may be Draupnir's management room; cannot be watched |
-| ~admin_room_only~      | ~true~                         | commands only in the control room or in the watched room they act on; no DMs           |
+| ~admin_room_only~      | ~true~                         | commands only in the control room or in the watched room they act on; no DMs unless no ~control_room~ is set. With ~false~, the bot accepts an admin's DM invite |
 | ~admins~               | ~[]~                           | may run every command and invite the bot                                               |
 | ~command_power_level~  | 50                             | room power needed to run commands for that room; 1 to 9007199254740991 (2^53 - 1)      |
 | ~max_pending_per_room~ | 5000                           | 1 to 1,000,000; the raid cap; command: ~maxpending~                                    |
@@ -58,14 +59,14 @@ When the same setting is set in several places, the later one in this list wins:
 | ~phrase~                | none                                      | needed for mode ~phrase~; up to 200 characters                                                        |
 | ~max_attempts~          | 0                                         | 0 to 100 wrong answers before removal; 0 = no limit                                                   |
 | ~notify~                | ~true~                                    | post a notice when someone joins                                                                      |
-| ~notice_template~       | built in                                  | the join notice; up to 2000 bytes; ~{user}~ ~{code}~ ~{timeout}~ (or ~{time}~) ~{phrase}~ ~{count}~    |
+| ~notice_template~       | built in                                  | the join notice; up to 2000 bytes; ~{user}~ up to 8 times; ~{code}~ ~{timeout}~ (or ~{time}~) ~{phrase}~ ~{count}~    |
 | ~group_notice_template~ | built in                                  | one notice for many joiners at once (a raid); names nobody; ~{time}~ ~{phrase}~ ~{count}~              |
 | ~pass_template~         | none (off)                                | posted after someone answers; up to 2000 bytes; ~{user}~ up to 8 times; one message names up to 25 people |
 | ~redact_replies~        | ~false~                                   | delete the joiner's answers once they pass or are removed                                             |
 | ~redact_challenge~      | ~true~                                    | delete the notice once everyone in it has passed or been removed                                      |
-| ~redact_on_removal~     | ~false~                                   | delete a pending joiner's messages (up to the last 128 the bot counted) when a moderator, another bot or a ~kick~/~ban~ command removes them |
+| ~redact_on_removal~     | ~false~                                   | delete a pending joiner's messages (every one while pending, but only the last 128 per user; older ones stay) when a moderator, another bot or a ~kick~/~ban~ command removes them. It redacts only when the remover has the room's redact level, read when the bot handles the removal |
 | ~kick_reason~           | "Did not complete the room check in time" | up to 500 bytes                                                                                       |
-| ~overflow_reason~       | ~kick_reason~                             | kick reason while the room is over ~max_pending_per_room~; up to 500 bytes                            |
+| ~overflow_reason~       | "The room is busy; try again later"       | kick reason while the room is over ~max_pending_per_room~; up to 500 bytes                            |
 | ~ban_after~             | 0                                         | 0 to 1000; ban on the Nth removal within ~ban_window~; 1 = ban at once; 0 = never                     |
 | ~ban_window~            | ~24h~                                     | up to 365d                                                                                            |
 | ~ban_reason~            | "Repeatedly failed the room check"        | up to 500 bytes                                                                                       |

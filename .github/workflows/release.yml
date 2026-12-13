@@ -18,10 +18,15 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    outputs:
+      epoch: ${{ steps.epoch.outputs.epoch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The commit time is the build time in `version`; the binary job's image has no git.
+      - id: epoch
+        run: echo "epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
       - name: Tag matches Cargo.toml
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -48,14 +53,11 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.98.1"
       # Container jobs check out under /__w, not the host path in github.workspace.
       RUSTFLAGS: "--remap-path-prefix=/__w=."
+      SOURCE_DATE_EPOCH: ${{ needs.test.outputs.epoch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Tag matches Cargo.toml
-        run: |
-          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != Cargo.toml $v"; exit 1; }
       - run: apt-get update && apt-get install -y --no-install-recommends cmake clang
       # The checkout may lack .git (no git in the image); build.rs reads the revision here.
       - run: HALLPASS_REVISION="$(printf %.12s "$GITHUB_SHA")" cargo build --release --locked
@@ -138,6 +140,7 @@ jobs:
           podman build -f deploy/Containerfile \
             --build-arg VERSION="${GITHUB_REF_NAME#v}" --build-arg REVISION="$GITHUB_SHA" \
             --build-arg SOURCE="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
             -t matrix-hallpass .
       - name: Smoke test
         run: |

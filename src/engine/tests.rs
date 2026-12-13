@@ -19,6 +19,10 @@ fn uid(s: &str) -> OwnedUserId {
     s.try_into().unwrap()
 }
 
+fn eid(s: &str) -> OwnedEventId {
+    s.try_into().unwrap()
+}
+
 fn config(extra: &str) -> Config {
     let text = format!(
         r#"
@@ -95,6 +99,35 @@ impl T {
         self.e.entries.get(&Self::key(user)).map(|e| &e.p)
     }
 
+    /// The join reference of the pending entry for `user`.
+    fn jr(&self, user: &str) -> JoinRef {
+        self.e.entries[&Self::key(user)].join_ref()
+    }
+
+    /// An engine where `@u:x` has just joined (event `$j`).
+    async fn joined(extra: &str) -> Self {
+        let mut t = Self::new(extra);
+        t.feed(vec![join("@u:x", "$j", None)]).await;
+        t
+    }
+
+    /// Wait for the audit lines to be posted; the requests sent so far.
+    async fn flushed(&mut self) -> Vec<Request> {
+        self.e.audit.flush().await;
+        self.take()
+    }
+
+    /// Run timers as if `ms` had passed; the requests sent meanwhile.
+    fn run(&mut self, ms: i64) -> Vec<Request> {
+        self.after(ms);
+        self.take()
+    }
+
+    /// Run timers past the 1 m deadline of a user who said nothing; the requests sent.
+    fn lapse(&mut self) -> Vec<Request> {
+        self.run(61_000)
+    }
+
     /// Run timers as if `ms` had passed.
     /// A sync was handled at that time too: deadlines wait for one.
     fn after(&mut self, ms: i64) {
@@ -103,6 +136,28 @@ impl T {
         self.e.synced_until = at;
         self.e.tick(at);
     }
+}
+
+/// An engine over `store` with the default config, recording its requests nowhere.
+fn engine_on(store: Store) -> Engine {
+    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
+    let (_tx, rx) = mpsc::channel(1024);
+    Engine::new(Arc::new(config("")), store, actions, Audit::noop(), rx).unwrap()
+}
+
+/// An engine that posts its audit lines to `!log:x`, with the requests it records and its audit.
+fn logged() -> (Engine, Arc<Mutex<Vec<Request>>>, Audit) {
+    let (actions, rec) = Actions::recording(BOT.try_into().unwrap());
+    let (_tx, rx) = mpsc::channel(1024);
+    let audit = Audit::start(Some(actions.clone()), Some("!log:x".try_into().unwrap()), Duration::from_secs(3600));
+    let mut e = Engine::new(Arc::new(config("")), Store::memory().unwrap(), actions, audit.clone(), rx).unwrap();
+    e.checked_rooms = true;
+    (e, rec, audit)
+}
+
+/// A finished history scan for `join` that found `events`.
+fn verified(join: JoinRef, events: Vec<MessageEv>) -> ActionResult {
+    ActionResult::Verified { join, events, scan_complete: true, scan_exhausted: false }
 }
 
 fn synced(events: Vec<Ev>, initial: bool, token: &str) -> Synced {
@@ -241,10 +296,6 @@ fn make_pl(users: serde_json::Value) -> RoomPowerLevels {
     )
 }
 
-fn jr(t: &T, user: &str) -> JoinRef {
-    t.e.entries[&T::key(user)].join_ref()
-}
-
 fn redacts(reqs: &[Request], id: &str) -> bool {
     reqs.iter().any(|r| matches!(r, Request::Redact { ids, .. } if ids.iter().any(|i| i.as_str() == id)))
 }
@@ -297,30 +348,26 @@ async fn silent_joiner_is_kicked_then_banned() {
     let mut t = T::new("ban_after = 2");
     t.feed(vec![join("@u:x", "$j1", Some(Membership::Leave))]).await;
     assert!(t.pending("@u:x").is_some());
-    t.after(0);
-    let reqs = t.take();
+    let reqs = t.run(0);
     assert!(
         matches!(&reqs[0], Request::Challenge { users, body, .. } if users.len() == 1 && body.contains("within 1m")),
         "{reqs:?}"
     );
     assert!(removes(&reqs).is_empty(), "not before the deadline");
 
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), false)]);
     let r = removed_result(&t, "@u:x", false);
     t.e.on_result(r);
     assert!(t.pending("@u:x").is_none());
 
     // Second time within the window: ban.
     t.feed(vec![join("@u:x", "$j2", Some(Membership::Leave))]).await;
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), true)]);
 }
 
 #[tokio::test]
 async fn any_message_passes_and_counts_live_even_with_clock_skew() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     let Ev::Message(mut m) = text("@u:x", "$m", "hello") else { unreachable!() };
     m.ts = 0; // server clock far behind ours
     t.feed(vec![Ev::Message(m)]).await;
@@ -335,8 +382,7 @@ async fn any_message_passes_and_counts_live_even_with_clock_skew() {
 async fn code_mode_with_challenge_redaction() {
     let mut t = T::new("mode = \"code\"\nmax_attempts = 2\nredact_replies = true");
     t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(0);
-    let reqs = t.take();
+    let reqs = t.run(0);
     let Request::Challenge { body, .. } = &reqs[0] else { panic!("{reqs:?}") };
     let code = t.pending("@u:x").unwrap().code.clone().unwrap();
     assert!(body.contains(&code));
@@ -391,8 +437,7 @@ async fn exemptions_and_initial_sync() {
 
 #[tokio::test]
 async fn leaving_and_rejoining_keeps_the_clock() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     let deadline = t.pending("@u:x").unwrap().deadline;
     t.feed(vec![leave("@u:x", "$l")]).await;
     t.feed(vec![join("@u:x", "$j2", Some(Membership::Leave))]).await;
@@ -400,8 +445,7 @@ async fn leaving_and_rejoining_keeps_the_clock() {
 
     // Leave, let the deadline pass, rejoin: only the short grace is left.
     t.feed(vec![leave("@u:x", "$l2")]).await;
-    t.after(61_000);
-    assert!(removes(&t.take()).is_empty(), "nobody to kick while away");
+    assert!(removes(&t.lapse()).is_empty(), "nobody to kick while away");
     let p = t.pending("@u:x").unwrap();
     assert!(p.extra.expired);
     t.feed(vec![join("@u:x", "$j3", Some(Membership::Leave))]).await;
@@ -414,21 +458,358 @@ async fn leaving_and_rejoining_keeps_the_clock() {
 async fn gap_forces_history_check_before_kick() {
     let mut t = T::new("");
     t.feed(vec![join("@u:x", "$j", None), Ev::Gap { room: ROOM.try_into().unwrap() }]).await;
-    t.after(61_000);
-    let reqs = t.take();
+    let reqs = t.lapse();
+    let Some(Request::ScanRoom { id, .. }) = reqs.iter().find(|r| matches!(r, Request::ScanRoom { .. })) else {
+        panic!("{reqs:?}")
+    };
+    assert!(reqs.iter().any(|r| matches!(r, Request::Verify { scan: true, .. })), "{reqs:?}");
+    let Ev::Message(m) = text("@u:x", "$m", "hi") else { unreachable!() };
+    t.e.on_result(scanned(*id, vec![m], &[]));
+    assert!(t.pending("@u:x").is_none(), "the missed message counts");
+    t.after(0);
+    assert!(removes(&t.take()).is_empty());
+}
+
+/// A Verify still covers a user the room scan did not reach (an error, a timeout, its pages).
+#[tokio::test]
+async fn verify_covers_a_user_the_room_scan_did_not_reach() {
+    let mut t = T::new("");
+    t.feed(vec![join("@u:x", "$j", None), Ev::Gap { room: ROOM.try_into().unwrap() }]).await;
+    t.after(0);
+    let (id, _) = one_scan(t.take());
+    let result = ActionResult::RoomScanned { room: room(), id, events: vec![], reached: vec![] };
+    t.e.on_result(result);
+    let reqs = t.lapse();
     let Some(Request::Verify { join, scan: true, .. }) = reqs.iter().find(|r| matches!(r, Request::Verify { .. }))
     else {
         panic!("{reqs:?}")
     };
     let Ev::Message(m) = text("@u:x", "$m", "hi") else { unreachable!() };
-    t.e.on_result(ActionResult::Verified {
-        join: join.clone(),
-        events: vec![m],
-        scan_complete: true,
-        scan_exhausted: false,
-    });
+    t.e.on_result(verified(join.clone(), vec![m]));
     assert!(t.pending("@u:x").is_none(), "the missed message counts");
     assert!(removes(&t.take()).is_empty());
+}
+
+/// A gap that comes while a Verify is out keeps `needs_verify`: the scan may have missed
+/// events, so the next Verify scans again. Without a gap it is cleared.
+#[tokio::test]
+async fn gap_during_verify_keeps_needs_verify() {
+    for gap in [false, true] {
+        let mut t = T::new("mode = \"code\"");
+        t.feed(vec![join("@u:x", "$j", None), utd_msg("@u:x", "$enc")]).await;
+        let reqs = t.lapse();
+        assert!(reqs.iter().any(|r| matches!(r, Request::Verify { scan: false, .. })), "{reqs:?}");
+        if gap {
+            t.feed(vec![Ev::Gap { room: room() }]).await;
+        }
+        t.e.on_result(verified(t.jr("@u:x"), vec![]));
+        assert_eq!(t.pending("@u:x").unwrap().needs_verify, gap, "gap {gap}");
+    }
+}
+
+/// A gap while the deadline's Verify is out retries the Verify before a kick: the answer may
+/// be in the gap.
+#[tokio::test]
+async fn gap_during_deadline_verify_retries_before_kicking() {
+    for gap in [false, true] {
+        let mut t = T::new("");
+        t.feed(vec![join("@u:x", "$j", None), Ev::Gap { room: room() }]).await;
+        t.after(0);
+        let (id, _) = one_scan(t.take());
+        t.e.on_result(ActionResult::RoomScanned { room: room(), id, events: vec![], reached: vec![] });
+        let reqs = t.lapse();
+        assert!(reqs.iter().any(|r| matches!(r, Request::Verify { scan: true, .. })), "{reqs:?}");
+        if gap {
+            t.feed(vec![Ev::Gap { room: room() }]).await;
+        }
+        t.e.on_result(verified(t.jr("@u:x"), vec![]));
+        assert_eq!(removes(&t.take()).is_empty(), gap, "gap {gap}");
+    }
+}
+
+/// In a raid every sync is limited: a second gap during the retried Verify kicks, and a read
+/// error after the gap retry still gets its own retries.
+#[tokio::test]
+async fn gap_retries_the_deadline_verify_once() {
+    for second_gap in [true, false] {
+        let mut t = T::new("");
+        t.feed(vec![join("@u:x", "$j", None), Ev::Gap { room: room() }]).await;
+        t.after(0);
+        let (id, _) = one_scan(t.take());
+        t.e.on_result(ActionResult::RoomScanned { room: room(), id, events: vec![], reached: vec![] });
+        t.lapse();
+        t.feed(vec![Ev::Gap { room: room() }]).await;
+        t.e.on_result(verified(t.jr("@u:x"), vec![]));
+        assert!(removes(&t.take()).is_empty(), "first gap retries");
+        let reqs = t.run(1_000_000);
+        assert!(reqs.iter().any(|r| matches!(r, Request::Verify { .. })), "{reqs:?}");
+        if second_gap {
+            t.feed(vec![Ev::Gap { room: room() }]).await;
+            t.e.on_result(verified(t.jr("@u:x"), vec![]));
+            assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
+        } else {
+            let r = ActionResult::Verified {
+                join: t.jr("@u:x"),
+                events: vec![],
+                scan_complete: false,
+                scan_exhausted: false,
+            };
+            t.e.on_result(r);
+            assert!(removes(&t.take()).is_empty(), "a read error still retries");
+            assert!(t.pending("@u:x").is_some());
+        }
+    }
+}
+
+/// A room scan result for `room()` that reached `reached`.
+fn scanned(id: u64, events: Vec<MessageEv>, reached: &[&str]) -> ActionResult {
+    ActionResult::RoomScanned { room: room(), id, events, reached: reached.iter().map(|u| uid(u)).collect() }
+}
+
+/// After a gap, one room scan reads for every pending user: a found message passes one
+/// user, and a reached join clears the other's history check.
+#[tokio::test]
+async fn gap_scans_the_room_once_for_all_users() {
+    let mut t = T::new("");
+    t.feed(vec![join("@a:x", "$ja", None), join("@b:x", "$jb", None), Ev::Gap { room: room() }]).await;
+    t.after(0);
+    let scans: Vec<_> = t.take().into_iter().filter(|r| matches!(r, Request::ScanRoom { .. })).collect();
+    let [Request::ScanRoom { id, users, .. }] = scans.as_slice() else { panic!("{scans:?}") };
+    assert_eq!(users.len(), 2);
+    let Ev::Message(m) = text("@a:x", "$m", "hi") else { unreachable!() };
+    t.e.on_result(scanned(*id, vec![m], &["@b:x"]));
+    assert!(t.pending("@a:x").is_none(), "the missed message counts");
+    assert!(!t.pending("@b:x").unwrap().needs_verify);
+    let reqs = t.lapse();
+    assert!(!reqs.iter().any(|r| matches!(r, Request::Verify { .. } | Request::ScanRoom { .. })), "{reqs:?}");
+    assert_eq!(removes(&reqs), vec![("@b:x".into(), false)]);
+}
+
+/// A gap while a room scan is out: its result still counts messages, but the users keep
+/// their history check, and a stale result is dropped.
+#[tokio::test]
+async fn room_scan_before_a_new_gap_keeps_the_check() {
+    let mut t = T::new("");
+    t.feed(vec![join("@b:x", "$jb", None), Ev::Gap { room: room() }]).await;
+    t.after(0);
+    let Some(Request::ScanRoom { id, .. }) = t.take().into_iter().find(|r| matches!(r, Request::ScanRoom { .. }))
+    else {
+        panic!()
+    };
+    t.feed(vec![Ev::Gap { room: room() }]).await;
+    t.e.on_result(scanned(id + 7, vec![], &["@b:x"]));
+    t.e.on_result(scanned(id, vec![], &["@b:x"]));
+    assert!(t.pending("@b:x").unwrap().needs_verify);
+    t.after(0);
+    assert!(!t.take().iter().any(|r| matches!(r, Request::ScanRoom { .. })), "ROOM_SCAN_EVERY between scans");
+    assert!(!t.e.scan_check && t.e.scan_due.is_some(), "the pause skips the entry walk until scan_due");
+    t.e.rooms.get_mut(&room()).unwrap().scan_after = Some(Instant::now());
+    t.e.scan_due = Some(Instant::now());
+    t.after(0);
+    assert!(t.take().iter().any(|r| matches!(r, Request::ScanRoom { .. })), "the new gap gets its own scan");
+}
+
+/// A raid limits every sync: each gap must not start a scan as soon as the last ends.
+#[tokio::test]
+async fn gaps_in_a_row_start_one_room_scan_per_pause() {
+    let mut t = T::new("");
+    t.feed(vec![join("@b:x", "$jb", None), Ev::Gap { room: room() }]).await;
+    t.after(0);
+    let mut sent = 0;
+    for _ in 0..5 {
+        for r in t.take() {
+            if let Request::ScanRoom { id, .. } = r {
+                sent += 1;
+                t.feed(vec![Ev::Gap { room: room() }]).await;
+                t.e.on_result(scanned(id, vec![], &[]));
+            }
+        }
+        t.after(0);
+    }
+    assert_eq!(sent, 1);
+}
+
+/// A `RoomState` made again (the bot lost and rejoined the room) gets new gap numbers, so
+/// an entry scanned before does not count as scanned.
+#[tokio::test]
+async fn a_new_room_state_does_not_reuse_gap_numbers() {
+    let mut t = T::new("");
+    t.feed(vec![join("@b:x", "$jb", None), Ev::Gap { room: room() }]).await;
+    let before = t.e.rooms[&room()].gap_seq;
+    t.e.rooms.get_mut(&room()).unwrap().gap_seq = 0;
+    t.e.bump_gap(&room());
+    assert!(t.e.rooms[&room()].gap_seq > before);
+}
+
+/// A gap in another room (a DM, the log room, a busy room) neither voids this room's scan
+/// nor starts it again.
+#[tokio::test]
+async fn a_gap_elsewhere_keeps_the_room_scan() {
+    let mut t = T::new("");
+    t.feed(vec![join("@b:x", "$jb", None), Ev::Gap { room: room() }]).await;
+    t.after(0);
+    let Some(Request::ScanRoom { id, .. }) = t.take().into_iter().find(|r| matches!(r, Request::ScanRoom { .. }))
+    else {
+        panic!()
+    };
+    let other: OwnedRoomId = "!busy:x".try_into().unwrap();
+    for _ in 0..3 {
+        t.feed(vec![Ev::Gap { room: other.clone() }]).await;
+    }
+    t.e.on_result(scanned(id, vec![], &["@b:x"]));
+    assert!(!t.pending("@b:x").unwrap().needs_verify);
+    t.after(0);
+    assert!(!t.take().iter().any(|r| matches!(r, Request::ScanRoom { .. })), "no scan again");
+}
+
+fn scan_requests(reqs: Vec<Request>) -> Vec<(u64, Vec<(OwnedUserId, OwnedEventId)>)> {
+    reqs.into_iter()
+        .filter_map(|r| match r {
+            Request::ScanRoom { id, users, .. } => Some((id, users)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The one room scan among `reqs`: its id and users with their stop events.
+fn one_scan(reqs: Vec<Request>) -> (u64, Vec<(OwnedUserId, OwnedEventId)>) {
+    let mut scans = scan_requests(reqs);
+    assert_eq!(scans.len(), 1, "{scans:?}");
+    scans.remove(0)
+}
+
+/// Lets the room's next scan start at once instead of after `ROOM_SCAN_EVERY`.
+fn end_scan_pause(t: &mut T) {
+    t.e.rooms.get_mut(&room()).unwrap().scan_after = Some(Instant::now());
+    t.e.scan_due = Some(Instant::now());
+}
+
+/// A raid keeps the syncs limited: a gap during each scan must not discard what it found,
+/// and a scan that no gap interrupts clears the check.
+#[tokio::test]
+async fn gaps_during_room_scans_keep_found_messages() {
+    let mut t = T::new("mode = \"count\"\ncount = 3");
+    t.feed(vec![join("@b:x", "$jb", None), Ev::Gap { room: room() }]).await;
+    t.after(0);
+    let b = uid("@b:x");
+    for (round, found) in [(1, "$m1"), (2, "$m2")] {
+        let (id, users) = one_scan(t.take());
+        assert_eq!(users, [(b.clone(), eid("$jb"))], "round {round}");
+        t.feed(vec![Ev::Gap { room: room() }]).await;
+        let Ev::Message(m) = text("@b:x", found, "hi") else { unreachable!() };
+        t.e.on_result(scanned(id, vec![m], &["@b:x"]));
+        let p = t.pending("@b:x").unwrap();
+        assert_eq!(p.msg_count, round, "the found message counts although a gap came");
+        assert!(p.needs_verify, "the gap keeps the check");
+        end_scan_pause(&mut t);
+        t.after(0);
+    }
+    let (id, _) = one_scan(t.take());
+    t.e.on_result(scanned(id, vec![], &["@b:x"]));
+    let p = t.pending("@b:x").unwrap();
+    assert!(!p.needs_verify, "a scan no gap interrupted clears the check");
+    assert_eq!(p.msg_count, 2);
+}
+
+/// A user the scan did not reach (an error, a timeout, its pages) is not put in another room
+/// scan: its own Verify takes over at the deadline.
+#[tokio::test]
+async fn unreached_users_are_not_scanned_again() {
+    let mut t = T::new("");
+    t.feed(vec![join("@b:x", "$jb", None), join("@c:x", "$jc", None), Ev::Gap { room: room() }]).await;
+    t.after(0);
+    let (id, users) = one_scan(t.take());
+    assert_eq!(users.len(), 2);
+    t.e.on_result(scanned(id, vec![], &["@b:x"]));
+    assert!(!t.pending("@b:x").unwrap().needs_verify);
+    end_scan_pause(&mut t);
+    t.after(0);
+    assert!(scan_requests(t.take()).is_empty(), "the same pages would be read again");
+    let reqs = t.lapse();
+    let verifies: Vec<_> = reqs
+        .iter()
+        .filter_map(|r| match r {
+            Request::Verify { join, scan: true, .. } => Some(join.user.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(verifies, [uid("@c:x")], "{reqs:?}");
+}
+
+/// An entry due while a room scan runs sends its own Verify; the scan's answer, if it comes
+/// first, clears the check and the entry goes to removal.
+#[tokio::test]
+async fn a_due_entry_sends_its_own_verify_while_a_room_scan_runs() {
+    let mut t = T::new("");
+    t.feed(vec![join("@a:x", "$ja", None), join("@b:x", "$jb", None), Ev::Gap { room: room() }]).await;
+    t.after(0);
+    let (id, _) = one_scan(t.take());
+    let reqs = t.lapse();
+    let verifies = reqs.iter().filter(|r| matches!(r, Request::Verify { scan: true, .. })).count();
+    assert_eq!((verifies, removes(&reqs).len()), (2, 0), "{reqs:?}");
+    t.e.on_result(scanned(id, vec![], &["@a:x"]));
+    assert!(!t.pending("@a:x").unwrap().needs_verify);
+    assert!(t.pending("@b:x").unwrap().needs_verify);
+}
+
+/// The scan reads for the users whose deadlines come first, not the oldest joins.
+#[tokio::test]
+async fn room_scan_takes_the_earliest_deadlines() {
+    let mut t = T::new("");
+    set_cap(&mut t, 100);
+    let evs: Vec<Ev> =
+        (0..ROOM_SCAN_USERS + 2).map(|i| join(&format!("@u{i:02}:x"), &format!("$j{i}"), None)).collect();
+    t.feed(evs).await;
+    let base = t.pending("@u00:x").unwrap().deadline;
+    t.e.reschedule(&T::key("@u00:x"), base + 10_000_000);
+    t.e.reschedule(&T::key(&format!("@u{:02}:x", ROOM_SCAN_USERS + 1)), base - 5_000);
+    t.feed(vec![Ev::Gap { room: room() }]).await;
+    t.after(0);
+    let (_, users) = one_scan(t.take());
+    assert_eq!(users.len(), ROOM_SCAN_USERS);
+    let names: Vec<String> = users.iter().map(|(u, _)| u.to_string()).collect();
+    assert!(names.contains(&format!("@u{:02}:x", ROOM_SCAN_USERS + 1)), "earliest deadline, joined last");
+    assert!(!names.contains(&"@u00:x".to_owned()), "latest deadline, joined first");
+}
+
+/// Rows loaded for a room that came back need a history check, so a scan starts without a gap.
+#[tokio::test]
+async fn rows_of_a_returning_room_start_a_room_scan() {
+    let mut t = T::joined("").await;
+    let mut none = config("");
+    none.rooms.clear();
+    t.e.reload_config(none).await.unwrap();
+    t.take();
+    t.e.scan_check = false;
+    t.e.reload_config(config("")).await.unwrap();
+    assert!(t.e.scan_check, "the loaded row needs a check");
+    t.after(0);
+    assert_eq!(scan_requests(t.take()).len(), 1);
+}
+
+/// `next_wake` includes the end of a room scan's pause, so a limited-sync raid with no other
+/// event still gets its next scan.
+#[tokio::test]
+async fn next_wake_includes_the_room_scan_pause() {
+    let mut t = T::new("");
+    t.e.scan_due = Some(Instant::now() + Duration::from_secs(3));
+    let wake = t.e.next_wake();
+    assert!(wake <= Duration::from_secs(3), "{wake:?}");
+}
+
+/// Long user IDs split a room scan so its sender filter stays under `ROOM_SCAN_ID_BYTES`.
+#[tokio::test]
+async fn long_user_ids_split_the_room_scan() {
+    let mut t = T::new("");
+    set_cap(&mut t, 100);
+    let users: Vec<String> = (0..20).map(|i| format!("@{}{i:02}:x", "a".repeat(240))).collect();
+    let mut evs: Vec<Ev> = users.iter().enumerate().map(|(i, u)| join(u, &format!("$j{i}"), None)).collect();
+    evs.push(Ev::Gap { room: room() });
+    t.feed(evs).await;
+    t.after(0);
+    let scans: Vec<_> = t.take().into_iter().filter(|r| matches!(r, Request::ScanRoom { .. })).collect();
+    let [Request::ScanRoom { users, .. }] = scans.as_slice() else { panic!("{scans:?}") };
+    assert_eq!(users.len(), ROOM_SCAN_ID_BYTES / 247, "one scan at a time, within the byte budget");
 }
 
 #[tokio::test]
@@ -436,7 +817,7 @@ async fn incomplete_history_scan_retries_before_kicking() {
     let mut t = T::new("");
     t.feed(vec![join("@u:x", "$j", None), Ev::Gap { room: ROOM.try_into().unwrap() }]).await;
     t.after(61_000);
-    let join = t.e.entries[&T::key("@u:x")].join_ref();
+    let join = t.jr("@u:x");
     t.take();
     t.e.on_result(ActionResult::Verified {
         join: join.clone(),
@@ -450,34 +831,30 @@ async fn incomplete_history_scan_retries_before_kicking() {
 
 #[tokio::test]
 async fn ban_without_power_falls_back_to_kick_and_transient_retries() {
-    let mut t = T::new("ban_after = 1");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("ban_after = 1").await;
     t.after(61_000);
-    let join = t.e.entries[&T::key("@u:x")].join_ref();
+    let join = t.jr("@u:x");
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
     t.e.on_result(ActionResult::NoPower { join: join.clone(), banning: true });
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
     assert!(t.e.entries[&T::key("@u:x")].p.extra.cannot_ban);
-    let join = t.e.entries[&T::key("@u:x")].join_ref();
+    let join = t.jr("@u:x");
     t.e.on_result(ActionResult::RemoveFailed { join, failure: Failure::Transient { why: "429".into(), sent: true } });
     let e = &t.e.entries[&T::key("@u:x")];
     assert_eq!(e.phase, Phase::Idle);
     assert!(e.p.deadline >= now_ms() + 29_000);
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), false)]);
 }
 
 #[tokio::test]
 async fn rate_limited_removal_follows_retry_after_and_gives_up_after_an_hour() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
+    let mut t = T::joined("").await;
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), false)]);
     // Far more 429s than MAX_REMOVE_FAILURES: none of them count.
     for _ in 0..MAX_REMOVE_FAILURES * 3 {
         let before = now_ms();
         t.e.on_result(ActionResult::RemoveFailed {
-            join: t.e.entries[&T::key("@u:x")].join_ref(),
+            join: t.jr("@u:x"),
             failure: Failure::RateLimited { retry_after_ms: Some(5_000) },
         });
         let e = &t.e.entries[&T::key("@u:x")];
@@ -491,7 +868,7 @@ async fn rate_limited_removal_follows_retry_after_and_gives_up_after_an_hour() {
     }
     // A plain transient failure in between still counts, and does not reset the 429 clock.
     let since = t.e.entries[&T::key("@u:x")].limited_since;
-    let join = t.e.entries[&T::key("@u:x")].join_ref();
+    let join = t.jr("@u:x");
     t.e.on_result(ActionResult::RemoveFailed {
         join: join.clone(),
         failure: Failure::Transient { why: "HTTP 502".into(), sent: true },
@@ -503,7 +880,7 @@ async fn rate_limited_removal_follows_retry_after_and_gives_up_after_an_hour() {
     assert_eq!(removes(&t.take()).len(), 1);
     // After an hour of 429s it gives up.
     t.e.entries.get_mut(&T::key("@u:x")).unwrap().limited_since = now_ms() - ms(MAX_RATE_LIMITED);
-    let join = t.e.entries[&T::key("@u:x")].join_ref();
+    let join = t.jr("@u:x");
     t.e.on_result(ActionResult::RemoveFailed { join, failure: Failure::RateLimited { retry_after_ms: None } });
     assert!(t.pending("@u:x").is_none(), "dropped");
     t.after(120_000);
@@ -565,9 +942,13 @@ async fn pass_and_exempt_commands() {
 async fn invites_only_from_admins_to_known_rooms() {
     let mut t = T::new("");
     t.feed(vec![
-        Ev::Invited { room: ROOM.try_into().unwrap(), inviter: Some(ADMIN.try_into().unwrap()) },
-        Ev::Invited { room: ROOM.try_into().unwrap(), inviter: Some("@rando:x".try_into().unwrap()) },
-        Ev::Invited { room: "!elsewhere:x".try_into().unwrap(), inviter: Some(ADMIN.try_into().unwrap()) },
+        Ev::Invited { room: ROOM.try_into().unwrap(), inviter: Some(ADMIN.try_into().unwrap()), direct: false },
+        Ev::Invited { room: ROOM.try_into().unwrap(), inviter: Some("@rando:x".try_into().unwrap()), direct: false },
+        Ev::Invited {
+            room: "!elsewhere:x".try_into().unwrap(),
+            inviter: Some(ADMIN.try_into().unwrap()),
+            direct: false,
+        },
     ])
     .await;
     let accepts: Vec<bool> = t
@@ -576,6 +957,76 @@ async fn invites_only_from_admins_to_known_rooms() {
         .filter_map(|r| if let Request::Invite { accept, .. } = r { Some(*accept) } else { None })
         .collect();
     assert_eq!(accepts, vec![true, false, false]);
+}
+
+/// An admin's direct chat is accepted where DM commands work: not with `admin_room_only`
+/// and a control room. Nobody else's is.
+#[tokio::test]
+async fn admin_dm_invites_follow_admin_room_only() {
+    let mut t = T::new("");
+    let dm = |who: &str| Ev::Invited { room: "!dm:x".try_into().unwrap(), inviter: Some(uid(who)), direct: true };
+    t.feed(vec![dm(ADMIN), dm("@rando:x")]).await;
+    let accepts = |t: &mut T| -> Vec<bool> {
+        t.take()
+            .iter()
+            .filter_map(|r| if let Request::Invite { accept, .. } = r { Some(*accept) } else { None })
+            .collect()
+    };
+    assert_eq!(accepts(&mut t), vec![true, false]);
+    Arc::make_mut(&mut t.e.cfg).bot.admin_room_only = true;
+    t.feed(vec![dm(ADMIN)]).await;
+    assert_eq!(accepts(&mut t), vec![false]);
+}
+
+/// A refused invite reaches the log room once per room per hour, and at most
+/// `MAX_INVITE_LOGS` rooms do; every invite is still answered.
+#[tokio::test]
+async fn refused_invites_are_logged_once_per_room() {
+    let (mut e, rec, audit) = logged();
+    let invite =
+        |r: String| Ev::Invited { room: r.as_str().try_into().unwrap(), inviter: Some(uid("@rando:x")), direct: false };
+    let mut evs: Vec<Ev> = (0..3).map(|_| invite("!spam:x".to_owned())).collect();
+    evs.extend((0..MAX_INVITE_LOGS + 5).map(|i| invite(format!("!r{i}:x"))));
+    e.on_batch(synced(evs, false, "tok")).await;
+    audit.flush().await;
+    let reqs = std::mem::take(&mut *rec.lock().unwrap());
+    let answers = reqs.iter().filter(|r| matches!(r, Request::Invite { accept: false, .. })).count();
+    assert_eq!(answers, MAX_INVITE_LOGS + 8);
+    let lines: usize = reqs
+        .iter()
+        .filter_map(|r| match r {
+            Request::Notice { room, body, .. } if room.as_str() == "!log:x" => Some(body.matches("invite").count()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(lines, MAX_INVITE_LOGS, "{reqs:?}");
+}
+
+/// Refusals of invites from a bot admin have their own `MAX_ADMIN_INVITE_LOGS` log lines an hour,
+/// so a flood from strangers that used up `MAX_INVITE_LOGS` does not hide them.
+#[tokio::test]
+async fn admin_invite_refusals_keep_their_own_log_cap() {
+    let (mut e, rec, audit) = logged();
+    let invite = |r: String, who: &str| Ev::Invited {
+        room: r.as_str().try_into().unwrap(),
+        inviter: Some(uid(who)),
+        direct: false,
+    };
+    let mut evs: Vec<Ev> = (0..MAX_INVITE_LOGS + 5).map(|i| invite(format!("!r{i}:x"), "@rando:x")).collect();
+    evs.extend((0..MAX_ADMIN_INVITE_LOGS + 3).map(|i| invite(format!("!a{i}:x"), ADMIN)));
+    e.on_batch(synced(evs, false, "tok")).await;
+    audit.flush().await;
+    let reqs = std::mem::take(&mut *rec.lock().unwrap());
+    let lines = |prefix: &str| -> usize {
+        reqs.iter()
+            .filter_map(|r| match r {
+                Request::Notice { room, body, .. } if room.as_str() == "!log:x" => Some(body.matches(prefix).count()),
+                _ => None,
+            })
+            .sum()
+    };
+    assert_eq!(lines("!a"), MAX_ADMIN_INVITE_LOGS, "{reqs:?}");
+    assert_eq!(lines("!r"), MAX_INVITE_LOGS);
 }
 
 #[tokio::test]
@@ -592,9 +1043,7 @@ async fn pending_survives_restart_with_grace() {
         // Pretend the deadline passed while we were down.
         e.reschedule(&key, 1);
     }
-    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let e = Engine::new(Arc::new(config("")), Store::open(store_path).unwrap(), actions, Audit::noop(), rx).unwrap();
+    let e = engine_on(Store::open(store_path).unwrap());
     let p = &e.entries[&T::key("@u:x")].p;
     assert!(p.deadline > now_ms() + 60_000, "restart grace applied");
     assert_eq!(e.sync_token().as_deref(), Some("tok"));
@@ -627,7 +1076,8 @@ async fn restart_grace_is_granted_once_per_entry() {
         assert_eq!(t.pending("@u:x").unwrap().deadline, 1, "second restart: no new grace");
         t.after(1);
         let reqs = t.take();
-        assert!(reqs.iter().any(|r| matches!(r, Request::Verify { .. })), "overdue: history first, {reqs:?}");
+        let history = |r: &Request| matches!(r, Request::Verify { .. } | Request::ScanRoom { .. });
+        assert!(reqs.iter().any(history), "overdue: history first, {reqs:?}");
     }
     {
         let mut t = T::on(&dir.db(), "");
@@ -643,8 +1093,7 @@ async fn restart_grace_is_granted_once_per_entry() {
 /// Leaving and rejoining keeps the deadline, so it must not hand out the restart grace again.
 #[tokio::test]
 async fn rejoin_with_the_same_deadline_keeps_the_grace_mark() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.e.entries.get_mut(&T::key("@u:x")).unwrap().p.extra.grace_given = true;
     let deadline = t.pending("@u:x").unwrap().deadline;
     t.feed(vec![leave("@u:x", "$l"), join("@u:x", "$j2", Some(Membership::Leave))]).await;
@@ -667,9 +1116,7 @@ async fn restart_does_not_notify_overflow() {
         e.on_batch(synced(joins, false, "tok")).await;
         assert!(e.entries[&T::key("@u3:x")].p.extra.overflow);
     }
-    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let e = Engine::new(Arc::new(config("")), Store::open(store_path).unwrap(), actions, Audit::noop(), rx).unwrap();
+    let e = engine_on(Store::open(store_path).unwrap());
     let queued = &e.rooms[&room()].queue.as_ref().unwrap().waiting;
     assert_eq!(queued.len(), 3);
     assert!(!queued.contains(&uid("@u3:x")));
@@ -712,10 +1159,8 @@ async fn overflow_removals_never_ban() {
 
 #[tokio::test]
 async fn answer_during_removal_cancels_it() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    assert_eq!(removes(&t.take()).len(), 1);
+    let mut t = T::joined("").await;
+    assert_eq!(removes(&t.lapse()).len(), 1);
     let cancel = t.e.entries[&T::key("@u:x")].cancel.clone();
     t.feed(vec![text("@u:x", "$late", "sorry, here")]).await;
     assert!(t.pending("@u:x").is_none());
@@ -742,8 +1187,7 @@ async fn rejoin_soon_keeps_the_notice_and_cross_room_commands_are_refused() {
     t.e.on_result(sent(&t, &["@u:x"], Some("$chal")));
     t.take();
     t.feed(vec![leave("@u:x", "$l"), join("@u:x", "$j2", Some(Membership::Leave))]).await;
-    t.after(0);
-    let reqs = t.take();
+    let reqs = t.run(0);
     assert!(!reqs.iter().any(|r| matches!(r, Request::Redact { .. } | Request::Challenge { .. })), "{reqs:?}");
     assert_eq!(t.pending("@u:x").unwrap().challenge_event_id.as_ref().map(|e| e.as_str()), Some("$chal"));
 
@@ -755,8 +1199,7 @@ async fn rejoin_soon_keeps_the_notice_and_cross_room_commands_are_refused() {
 /// answer beats a deadline that passed while the engine was busy.
 #[tokio::test]
 async fn queued_answer_beats_the_deadline() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.take();
     t.e.reschedule(&T::key("@u:x"), now_ms() - 1);
     let rec = t.rec.clone();
@@ -779,8 +1222,7 @@ async fn queued_answer_beats_the_deadline() {
 /// even if it is handled after it.
 #[tokio::test]
 async fn deadline_waits_for_a_sync_sent_after_it() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.take();
     let deadline = now_ms() + 1_000;
     t.e.reschedule(&T::key("@u:x"), deadline);
@@ -830,11 +1272,7 @@ async fn database_read_errors_fail_open() {
 /// Database read errors reach the log room once, then at most every `DB_REPORT_EVERY`.
 #[tokio::test]
 async fn database_errors_reach_the_log_room() {
-    let (actions, rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let audit = Audit::start(Some(actions.clone()), Some("!log:x".try_into().unwrap()), Duration::from_secs(3600));
-    let mut e = Engine::new(Arc::new(config("")), Store::memory().unwrap(), actions, audit.clone(), rx).unwrap();
-    e.checked_rooms = true;
+    let (mut e, rec, audit) = logged();
     e.report_db_errors();
     e.store.exec("DROP TABLE exempt");
     e.on_batch(synced(vec![join("@u:x", "$j", None)], false, "tok")).await;
@@ -854,11 +1292,7 @@ async fn database_errors_reach_the_log_room() {
 /// the bot was down are missing, and the log room is told. A first-ever sync says nothing.
 #[tokio::test]
 async fn a_fresh_sync_with_saved_state_reaches_the_log_room() {
-    let (actions, rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let audit = Audit::start(Some(actions.clone()), Some("!log:x".try_into().unwrap()), Duration::from_secs(3600));
-    let mut e = Engine::new(Arc::new(config("")), Store::memory().unwrap(), actions, audit.clone(), rx).unwrap();
-    e.checked_rooms = true;
+    let (mut e, rec, audit) = logged();
     let fresh_lines = |rec: &Arc<Mutex<Vec<Request>>>| {
         rec.lock()
             .unwrap()
@@ -879,11 +1313,7 @@ async fn a_fresh_sync_with_saved_state_reaches_the_log_room() {
 
 #[tokio::test]
 async fn invite_only_room_with_exempt_invited_warns_once() {
-    let (actions, rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let audit = Audit::start(Some(actions.clone()), Some("!log:x".try_into().unwrap()), Duration::from_secs(3600));
-    let mut e = Engine::new(Arc::new(config("")), Store::memory().unwrap(), actions, audit.clone(), rx).unwrap();
-    e.checked_rooms = true;
+    let (mut e, rec, audit) = logged();
     e.test.powers.insert(uid(ADMIN), 100);
     let warnings = |rec: &Arc<Mutex<Vec<Request>>>| {
         rec.lock()
@@ -948,10 +1378,8 @@ async fn tombstones_are_capped() {
 /// The tombstone cap never drops an entry whose moderator ban is still waiting.
 #[tokio::test]
 async fn tombstone_cap_keeps_a_waiting_ban() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
+    let mut t = T::joined("").await;
+    t.lapse();
     t.e.execute(&uid(ADMIN), Cmd::Ban { user: uid("@u:x") }, Some(room()), &room()).await.unwrap();
     t.feed(vec![leave_by(BOT, "@u:x", "$l")]).await;
     for i in 0..10 {
@@ -976,22 +1404,16 @@ async fn undecryptable_answer_is_retried_then_kept() {
     for _ in 0..MAX_UTD_RETRIES {
         t.after(61_000 + 2_000_000);
         assert!(t.take().iter().any(|r| matches!(r, Request::Verify { .. })));
-        let jr = t.e.entries[&T::key("@u:x")].join_ref();
-        t.e.on_result(ActionResult::Verified {
-            join: jr,
-            events: vec![still.clone()],
-            scan_complete: true,
-            scan_exhausted: false,
-        });
+        let jr = t.jr("@u:x");
+        t.e.on_result(verified(jr, vec![still.clone()]));
         assert!(removes(&t.take()).is_empty());
         assert_eq!(t.e.entries[&T::key("@u:x")].phase, Phase::Idle);
     }
     t.after(61_000 + 2_000_000);
     t.take();
-    let jr = t.e.entries[&T::key("@u:x")].join_ref();
-    t.e.on_result(ActionResult::Verified { join: jr, events: vec![still], scan_complete: true, scan_exhausted: false });
-    t.e.audit.flush().await;
-    let reqs = t.take();
+    let jr = t.jr("@u:x");
+    t.e.on_result(verified(jr, vec![still]));
+    let reqs = t.flushed().await;
     assert!(removes(&reqs).is_empty(), "kept once the retries are used up: {reqs:?}");
     assert!(t.pending("@u:x").is_none());
     let lines = log_lines(&reqs);
@@ -1002,18 +1424,13 @@ async fn undecryptable_answer_is_retried_then_kept() {
     t.feed(vec![join("@u:x", "$j", None), utd_msg("@u:x", "$enc")]).await;
     let code = t.pending("@u:x").unwrap().code.clone().unwrap();
     t.after(61_000);
-    let jr = t.e.entries[&T::key("@u:x")].join_ref();
-    t.e.on_result(ActionResult::Verified {
-        join: jr,
-        events: vec![still_utd("$enc")],
-        scan_complete: true,
-        scan_exhausted: false,
-    });
+    let jr = t.jr("@u:x");
+    t.e.on_result(verified(jr, vec![still_utd("$enc")]));
     t.after(200_000);
-    let jr = t.e.entries[&T::key("@u:x")].join_ref();
+    let jr = t.jr("@u:x");
     let Ev::Message(mut m) = text("@u:x", "$enc", &code) else { unreachable!() };
     m.event_type = "m.room.message".into();
-    t.e.on_result(ActionResult::Verified { join: jr, events: vec![m], scan_complete: true, scan_exhausted: false });
+    t.e.on_result(verified(jr, vec![m]));
     assert!(t.pending("@u:x").is_none());
     assert!(removes(&t.take()).is_empty());
 }
@@ -1092,18 +1509,28 @@ async fn custom_group_notice_and_overflow_reason() {
         .filter_map(|r| if let Request::Remove { reason, .. } = r { Some(reason) } else { None })
         .collect();
     assert_eq!(reasons, vec!["Room is full".to_owned()]);
+
+    let mut t = T::new("");
+    set_cap(&mut t, 1);
+    let joins: Vec<Ev> = (0..4).map(|i| join(&format!("@u{i}:x"), &format!("$j{i}"), None)).collect();
+    t.feed(joins).await;
+    t.after(1);
+    let reasons: Vec<String> = t
+        .take()
+        .into_iter()
+        .filter_map(|r| if let Request::Remove { reason, .. } = r { Some(reason) } else { None })
+        .collect();
+    assert!(!reasons.is_empty() && reasons.iter().all(|r| r == config::OVERFLOW_REASON), "{reasons:?}");
 }
 
 /// When the bot is removed from a room, its pending users are dropped
 /// rather than failing one by one.
 #[tokio::test]
 async fn bot_removed_drops_pending() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.feed(vec![Ev::BotLeft { room: room() }]).await;
     assert!(t.e.entries.is_empty());
-    t.after(61_000);
-    assert!(removes(&t.take()).is_empty());
+    assert!(removes(&t.lapse()).is_empty());
 }
 
 /// A room the bot lost is still in the config: its policy and its (no) powers stay,
@@ -1130,9 +1557,7 @@ async fn bad_stored_rows_do_not_stop_the_start() {
          INSERT INTO pending(room_id, user_id, join_event_id, joined_at, deadline, mode, required)
            VALUES ('!room:x', '@u:x', '$j', 0, 0, 'nonsense', 1);",
     );
-    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let e = Engine::new(Arc::new(config("")), store, actions, Audit::noop(), rx).unwrap();
+    let e = engine_on(store);
     assert!(e.entries.is_empty());
     assert!(e.store.load_pending().unwrap().is_empty(), "the bad row is gone");
 }
@@ -1202,9 +1627,9 @@ async fn leave_during_verify_does_not_kick() {
     let mut t = T::new("");
     t.feed(vec![join("@u:x", "$j", None), Ev::Gap { room: room() }]).await;
     t.after(61_000);
-    let jr = t.e.entries[&T::key("@u:x")].join_ref();
+    let jr = t.jr("@u:x");
     t.feed(vec![leave("@u:x", "$l")]).await;
-    t.e.on_result(ActionResult::Verified { join: jr, events: vec![], scan_complete: true, scan_exhausted: false });
+    t.e.on_result(verified(jr, vec![]));
     t.after(62_000);
     assert!(removes(&t.take()).is_empty());
     assert!(t.pending("@u:x").unwrap().left_at.is_some(), "kept as a tombstone");
@@ -1229,8 +1654,7 @@ async fn joins_older_than_the_catchup_limit_are_not_checked() {
 /// Messages in an initial (fresh) sync are history and do not count.
 #[tokio::test]
 async fn initial_sync_messages_do_not_count() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.e.on_batch(synced(vec![text("@u:x", "$old", "hi")], true, "t")).await;
     let p = t.pending("@u:x").unwrap();
     assert_eq!(p.msg_count, 0);
@@ -1292,8 +1716,7 @@ async fn no_redactions_without_power() {
 
 #[tokio::test]
 async fn ban_command_forces_ban() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     assert!(t.pending("@u:x").is_some());
     t.feed(vec![text(ADMIN, "$c", ".hallpass ban @u:x")]).await;
     let reqs = t.take();
@@ -1393,19 +1816,13 @@ mode = "code"
 
 #[tokio::test]
 async fn ban_after_one_bans_on_the_first_failure() {
-    let mut t = T::new("ban_after = 1");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
+    let mut t = T::joined("ban_after = 1").await;
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), true)]);
 }
 
 #[tokio::test]
 async fn audit_formats_failure_reason_and_room_label() {
-    let (actions, rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let audit = Audit::start(Some(actions.clone()), Some("!log:x".try_into().unwrap()), Duration::from_secs(3600));
-    let mut e = Engine::new(Arc::new(config("")), Store::memory().unwrap(), actions, audit.clone(), rx).unwrap();
-    e.checked_rooms = true;
+    let (mut e, rec, audit) = logged();
     e.room_mut(&room()).label = Some("Lobby".to_owned());
     e.on_batch(synced(vec![join("@u:x", "$j", None)], false, "tok")).await;
     let _ = std::mem::take(&mut *rec.lock().unwrap());
@@ -1503,9 +1920,7 @@ async fn graceful_shutdown_drains_action_results() {
     assert!(e.entries.contains_key(&(room(), uid("@u:x"))));
 
     let join_ref = JoinRef { room: room(), user: uid("@u:x"), join_event_id: "$j1".try_into().unwrap(), attempt: 0 };
-    tx.send(ActionResult::Verified { join: join_ref, events: vec![], scan_complete: true, scan_exhausted: false })
-        .await
-        .unwrap();
+    tx.send(verified(join_ref, vec![])).await.unwrap();
 
     e.drain_results(&actions).await;
 
@@ -1703,6 +2118,53 @@ async fn moderators_cannot_remove_users_at_or_above_their_power() {
         if body.contains("banning @admin_target:x"))));
 }
 
+fn mod_levels(kick: i64, ban: i64) -> RoomPowerLevels {
+    let content: matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsEventContent =
+        serde_json::from_value(serde_json::json!({ "kick": kick, "ban": ban })).unwrap();
+    let rules = matrix_sdk::ruma::RoomVersionId::V11.rules().unwrap().authorization;
+    RoomPowerLevels::new(
+        matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsSource::Original(content),
+        &rules,
+        vec![],
+    )
+}
+
+#[tokio::test]
+async fn moderator_commands_respect_the_rooms_kick_and_ban_levels() {
+    let mut t = T::new("");
+    t.e.test.powers.insert(uid("@mod:x"), 50);
+    t.e.test.powers.insert(uid("@u:x"), 0);
+    t.e.test.room_power_levels.insert(room(), mod_levels(50, 100));
+
+    t.feed(vec![text("@mod:x", "$c1", ".hallpass ban @u:x")]).await;
+    let reqs = t.take();
+    assert!(reqs.iter().any(|r| matches!(r, Request::Notice { body, .. } if body.contains("needs 100 to ban"))));
+    assert!(moderates(&reqs).is_empty());
+
+    t.feed(vec![text("@mod:x", "$c2", ".hallpass kick @u:x")]).await;
+    let reqs = t.take();
+    assert_eq!(moderates(&reqs), vec![("@u:x".to_owned(), false)]);
+
+    // Admins are not bound by the room's levels.
+    t.feed(vec![text(ADMIN, "$c3", ".hallpass ban @u:x")]).await;
+    assert_eq!(moderates(&t.take()), vec![("@u:x".to_owned(), true)]);
+}
+
+#[tokio::test]
+async fn members_past_ten_thousand_are_still_known_after_a_gap() {
+    let mut t = T::new("");
+    let joined = &mut t.e.room_mut(&room()).joined;
+    for i in 0..10_000 {
+        joined.insert(uid(&format!("@m{i}:x")));
+    }
+    // Seen in the initial sync: a member from before the bot started.
+    t.e.on_batch(synced(vec![join("@late:x", "$j1", None)], true, "t")).await;
+    t.feed(vec![Ev::Gap { room: room() }]).await;
+    // A profile change after the gap arrives without `prev_content`.
+    t.feed(vec![join("@late:x", "$j2", None)]).await;
+    assert!(t.pending("@late:x").is_none());
+}
+
 #[tokio::test]
 async fn admins_are_exempt_below_exempt_power_above() {
     let mut t = T::new("exempt_power_above = 100");
@@ -1715,7 +2177,7 @@ async fn history_scan_exhausted_removes() {
     let mut t = T::new("");
     t.feed(vec![join("@u:x", "$j", None), Ev::Gap { room: room() }]).await;
     t.after(61_000);
-    let join = t.e.entries[&T::key("@u:x")].join_ref();
+    let join = t.jr("@u:x");
     t.take();
     t.e.on_result(ActionResult::Verified { join, events: vec![], scan_complete: false, scan_exhausted: true });
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
@@ -1725,17 +2187,15 @@ async fn history_scan_exhausted_removes() {
 async fn action_result_not_member_and_permanent_removal_failure() {
     let mut t = T::new("");
     t.feed(vec![join("@u1:x", "$j1", None)]).await;
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u1:x".into(), false)]);
-    let join1 = t.e.entries[&T::key("@u1:x")].join_ref();
+    assert_eq!(removes(&t.lapse()), vec![("@u1:x".into(), false)]);
+    let join1 = t.jr("@u1:x");
     t.e.on_result(ActionResult::NotMember { join: join1 });
     let e1 = &t.e.entries[&T::key("@u1:x")];
     assert!(e1.p.left_at.is_some());
 
     t.feed(vec![join("@u2:x", "$j2", None)]).await;
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u2:x".into(), false)]);
-    let join2 = t.e.entries[&T::key("@u2:x")].join_ref();
+    assert_eq!(removes(&t.lapse()), vec![("@u2:x".into(), false)]);
+    let join2 = t.jr("@u2:x");
     t.e.on_result(ActionResult::RemoveFailed {
         join: join2,
         failure: Failure::Permanent("user cannot be removed".into()),
@@ -1745,8 +2205,7 @@ async fn action_result_not_member_and_permanent_removal_failure() {
 
 #[tokio::test]
 async fn challenge_sent_event_id_none_retries_twice() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.after(5_000);
     let reqs = t.take();
     assert!(reqs.iter().any(|r| matches!(r, Request::Challenge { .. })));
@@ -1837,11 +2296,7 @@ async fn direct_kick_and_ban_non_pending_user() {
 /// success counts in `stats`, but not toward a ban (no `kicks` row).
 #[tokio::test]
 async fn moderator_removal_results_are_audited_and_counted() {
-    let (actions, rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let audit = Audit::start(Some(actions.clone()), Some("!log:x".try_into().unwrap()), Duration::from_secs(3600));
-    let mut e = Engine::new(Arc::new(config("")), Store::memory().unwrap(), actions, audit.clone(), rx).unwrap();
-    e.checked_rooms = true;
+    let (mut e, rec, audit) = logged();
     e.test.powers.insert(uid(ADMIN), 100);
 
     let target = uid("@target:x");
@@ -2030,16 +2485,14 @@ async fn on_power_levels_reports_missing_ban_when_ban_after_is_set() {
 /// Ban requested while a kick is in flight: one ban follows, one removal is counted.
 #[tokio::test]
 async fn ban_during_kick_upgrades_once() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
+    let mut t = T::joined("").await;
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), false)]);
     t.e.execute(&uid(ADMIN), Cmd::Ban { user: uid("@u:x") }, Some(room()), &room()).await.unwrap();
     assert!(removes(&t.take()).is_empty(), "no second request while the kick is in flight");
-    let jr = t.e.entries[&T::key("@u:x")].join_ref();
+    let jr = t.jr("@u:x");
     t.e.on_result(ActionResult::Removed { join: jr.clone(), banned: false, counts: true });
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
-    let jr = t.e.entries[&T::key("@u:x")].join_ref();
+    let jr = t.jr("@u:x");
     t.e.on_result(ActionResult::Removed { join: jr, banned: true, counts: true });
     assert!(t.pending("@u:x").is_none());
     assert_eq!(t.e.store.kicks_since(&room(), &uid("@u:x"), 0).unwrap(), 1);
@@ -2261,7 +2714,7 @@ async fn joins_past_twice_cap_are_tracked_and_retried() {
     assert!(t.pending("@raider:x").is_some_and(|p| p.extra.overflow));
     t.after(0);
     assert!(removes(&t.take()).contains(&("@raider:x".into(), false)));
-    let jr = t.e.entries[&T::key("@raider:x")].join_ref();
+    let jr = t.jr("@raider:x");
     t.e.on_result(ActionResult::RemoveFailed {
         join: jr,
         failure: Failure::RateLimited { retry_after_ms: Some(1_000) },
@@ -2279,7 +2732,7 @@ async fn scan_and_decrypt_retries_have_separate_limits() {
     t.after(61_000);
     for _ in 0..MAX_SCAN_RETRIES {
         t.e.on_result(ActionResult::Verified {
-            join: t.e.entries[&T::key("@u:x")].join_ref(),
+            join: t.jr("@u:x"),
             events: vec![],
             scan_complete: false,
             scan_exhausted: false,
@@ -2287,12 +2740,7 @@ async fn scan_and_decrypt_retries_have_separate_limits() {
         t.after(120_000);
     }
     // Scan succeeds on the 4th attempt, but $u1 is still UTD.
-    t.e.on_result(ActionResult::Verified {
-        join: t.e.entries[&T::key("@u:x")].join_ref(),
-        events: vec![],
-        scan_complete: true,
-        scan_exhausted: false,
-    });
+    t.e.on_result(verified(t.jr("@u:x"), vec![]));
     let e = t.e.entries.get(&T::key("@u:x")).expect("must still get UTD retries");
     assert_eq!(e.utd_failures, 1);
 }
@@ -2305,7 +2753,7 @@ async fn scan_exhausted_removal_redacts_challenge() {
     t.e.on_result(sent(&t, &["@u:x"], Some("$chal")));
     t.take();
     t.after(61_000);
-    let join = t.e.entries[&T::key("@u:x")].join_ref();
+    let join = t.jr("@u:x");
     t.e.on_result(ActionResult::Verified {
         join: join.clone(),
         events: vec![],
@@ -2313,7 +2761,7 @@ async fn scan_exhausted_removal_redacts_challenge() {
         scan_exhausted: true,
     });
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
-    let join = t.e.entries[&T::key("@u:x")].join_ref();
+    let join = t.jr("@u:x");
     t.e.on_result(ActionResult::Removed { join, banned: false, counts: true });
     assert!(t.pending("@u:x").is_none());
     let reqs = t.take();
@@ -2372,9 +2820,8 @@ async fn notmember_after_sent_kick_counts() {
         assert_eq!(t.e.store.load_pending().unwrap()[0].extra.removal, RemoveState::Sending);
     }
     let mut t = T::on(&dir.db(), "ban_after = 2");
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
-    t.e.on_result(ActionResult::NotMember { join: jr(&t, "@u:x") });
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), false)]);
+    t.e.on_result(ActionResult::NotMember { join: t.jr("@u:x") });
     assert!(!t.e.entries.contains_key(&T::key("@u:x")));
     assert_eq!(kicks(&t, "@u:x"), 1);
     let counts = t.e.store.stats(None).unwrap();
@@ -2384,11 +2831,9 @@ async fn notmember_after_sent_kick_counts() {
 /// A first attempt that finds nobody is a user who left: tombstone, no kick on record.
 #[tokio::test]
 async fn notmember_on_first_kick_keeps_the_tombstone() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
-    t.e.on_result(ActionResult::NotMember { join: jr(&t, "@u:x") });
+    let mut t = T::joined("").await;
+    t.lapse();
+    t.e.on_result(ActionResult::NotMember { join: t.jr("@u:x") });
     let p = t.pending("@u:x").unwrap();
     assert!(p.left_at.is_some());
     assert_eq!(p.extra.removal, RemoveState::Idle);
@@ -2399,12 +2844,10 @@ async fn notmember_on_first_kick_keeps_the_tombstone() {
 /// finds nobody, since bans skip the membership check.
 #[tokio::test]
 async fn moderator_ban_is_sent_when_the_kick_finds_nobody() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
+    let mut t = T::joined("").await;
+    t.lapse();
     t.e.execute(&uid(ADMIN), Cmd::Ban { user: uid("@u:x") }, Some(room()), &room()).await.unwrap();
-    t.e.on_result(ActionResult::NotMember { join: jr(&t, "@u:x") });
+    t.e.on_result(ActionResult::NotMember { join: t.jr("@u:x") });
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
     t.e.on_result(removed_result(&t, "@u:x", true));
     assert!(t.pending("@u:x").is_none());
@@ -2426,8 +2869,7 @@ async fn force_ban_survives_restart() {
     let p = t.pending("@u:x").unwrap();
     assert!(p.extra.force_ban);
     assert_eq!(p.extra.fail_reason.as_deref(), Some("banned by @admin:x"));
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), true)]);
     assert_eq!(t.e.store.stats(None).unwrap()["timed_out"], 1);
 }
 
@@ -2441,9 +2883,8 @@ async fn ban_without_power_after_a_landed_kick_finishes_as_kicked() {
     t.e.execute(&uid(ADMIN), Cmd::Ban { user: uid("@u:x") }, Some(room()), &room()).await.unwrap();
     t.e.on_result(removed_result(&t, "@u:x", false));
     t.take();
-    t.e.on_result(ActionResult::NoPower { join: jr(&t, "@u:x"), banning: true });
-    t.e.audit.flush().await;
-    let reqs = t.take();
+    t.e.on_result(ActionResult::NoPower { join: t.jr("@u:x"), banning: true });
+    let reqs = t.flushed().await;
     assert!(removes(&reqs).is_empty(), "no second kick: {reqs:?}");
     assert!(t.pending("@u:x").is_none());
     assert_eq!(t.e.store.kicks_since(&room(), &uid("@u:x"), 0).unwrap(), 1);
@@ -2464,18 +2905,16 @@ async fn overflow_entry_honours_force_ban() {
 /// A late result from an older attempt must not touch the live one.
 #[tokio::test]
 async fn a_rate_limit_result_for_an_old_attempt_is_dropped() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
-    let old = jr(&t, "@u:x");
+    let mut t = T::joined("").await;
+    t.lapse();
+    let old = t.jr("@u:x");
     t.e.on_result(ActionResult::RemoveFailed {
         join: old.clone(),
         failure: Failure::RateLimited { retry_after_ms: Some(5_000) },
     });
     t.after(10_000);
     assert_eq!(removes(&t.take()).len(), 1, "retried");
-    let live = jr(&t, "@u:x");
+    let live = t.jr("@u:x");
     assert_eq!(live.attempt, old.attempt + 1);
     let deadline = t.pending("@u:x").unwrap().deadline;
     t.e.on_result(ActionResult::RemoveFailed {
@@ -2523,10 +2962,8 @@ async fn raid_episode_ends_with_cap_one() {
 /// A rejoin that gets a fresh notice starts its retries and notice time over.
 #[tokio::test]
 async fn rejoin_resets_challenge_retries_and_notice_time() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(0);
-    t.take();
+    let mut t = T::joined("").await;
+    t.run(0);
     t.e.on_result(sent(&t, &["@u:x"], Some("$c")));
     {
         let e = t.e.entries.get_mut(&T::key("@u:x")).unwrap();
@@ -2570,16 +3007,15 @@ async fn dropping_a_room_forgets_entries_and_redacts_nothing() {
 /// The 429 clock starts at the first 429 and is not restarted by later ones.
 #[tokio::test]
 async fn rate_limit_clock_starts_at_the_first_429() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.after(61_000);
     assert_eq!(t.e.entries[&T::key("@u:x")].limited_since, 0);
     let limited = Failure::RateLimited { retry_after_ms: Some(1_000) };
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@u:x"), failure: limited.clone() });
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@u:x"), failure: limited.clone() });
     let first = t.e.entries[&T::key("@u:x")].limited_since;
     assert_ne!(first, 0, "set by the first 429");
     t.after(7_000);
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@u:x"), failure: limited });
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@u:x"), failure: limited });
     assert_eq!(t.e.entries[&T::key("@u:x")].limited_since, first);
 }
 
@@ -2600,8 +3036,7 @@ fn challenge_queue_lists_each_waiting_user_once_in_order() {
 async fn a_shared_challenge_is_redacted_when_its_last_user_resolves() {
     let mut t = T::new("");
     t.feed(vec![join("@u1:x", "$j1", None), join("@u2:x", "$j2", None)]).await;
-    t.after(0);
-    t.take();
+    t.run(0);
     t.e.on_result(sent(&t, &["@u1:x", "@u2:x"], Some("$c")));
     t.feed(vec![text("@u1:x", "$m1", "hi")]).await;
     assert!(!redacts(&t.take(), "$c"));
@@ -2614,16 +3049,14 @@ async fn a_shared_challenge_is_redacted_when_its_last_user_resolves() {
 /// still retried, and the removal counts once.
 #[tokio::test]
 async fn ban_after_a_landed_kick_is_retried() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
+    let mut t = T::joined("").await;
+    t.lapse();
     t.e.execute(&uid(ADMIN), Cmd::Ban { user: uid("@u:x") }, Some(room()), &room()).await.unwrap();
     t.feed(vec![leave_by(BOT, "@u:x", "$l")]).await;
     assert!(t.pending("@u:x").unwrap().left_at.is_some());
     t.e.on_result(removed_result(&t, "@u:x", false));
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@u:x"), failure: lost("HTTP 502", true) });
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@u:x"), failure: lost("HTTP 502", true) });
     t.after(31_000);
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)], "the ban is retried");
     t.e.on_result(removed_result(&t, "@u:x", true));
@@ -2637,10 +3070,9 @@ async fn ban_after_a_landed_kick_is_retried() {
 async fn lost_kick_result_counts_on_the_bots_leave_event() {
     let mut t = T::new("");
     t.feed(vec![join("@u:x", "$j", None), join("@v:x", "$k", None)]).await;
-    t.after(61_000);
-    t.take();
+    t.lapse();
     for user in ["@u:x", "@v:x"] {
-        t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, user), failure: lost("timed out", true) });
+        t.e.on_result(ActionResult::RemoveFailed { join: t.jr(user), failure: lost("timed out", true) });
     }
     t.feed(vec![leave("@v:x", "$lv")]).await;
     assert!(t.pending("@v:x").unwrap().left_at.is_some());
@@ -2653,12 +3085,10 @@ async fn lost_kick_result_counts_on_the_bots_leave_event() {
 /// The kick landed, its result was lost, and a moderator asked for a ban: the ban goes out.
 #[tokio::test]
 async fn lost_kick_result_still_sends_the_moderators_ban() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
+    let mut t = T::joined("").await;
+    t.lapse();
     t.e.execute(&uid(ADMIN), Cmd::Ban { user: uid("@u:x") }, Some(room()), &room()).await.unwrap();
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@u:x"), failure: lost("timed out", true) });
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@u:x"), failure: lost("timed out", true) });
     t.feed(vec![leave_by(BOT, "@u:x", "$l")]).await;
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
     t.e.on_result(removed_result(&t, "@u:x", true));
@@ -2671,19 +3101,18 @@ async fn lost_kick_result_still_sends_the_moderators_ban() {
 async fn failures_after_a_landed_kick_finish_as_kicked() {
     let mut t = T::new("");
     t.feed(vec![join("@u:x", "$j", None), join("@v:x", "$k", None)]).await;
-    t.after(61_000);
-    t.take();
+    t.lapse();
     for user in ["@u:x", "@v:x"] {
         t.e.execute(&uid(ADMIN), Cmd::Ban { user: uid(user) }, Some(room()), &room()).await.unwrap();
         t.e.on_result(removed_result(&t, user, false));
     }
     let permanent = Failure::Permanent("HTTP 403: Forbidden".into());
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@u:x"), failure: permanent });
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@u:x"), failure: permanent });
     assert!(t.pending("@u:x").is_none());
     assert_eq!(kicks(&t, "@u:x"), 1);
 
     t.e.entries.get_mut(&T::key("@v:x")).unwrap().p.extra.remove_failures = MAX_REMOVE_FAILURES - 1;
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@v:x"), failure: lost("HTTP 502", true) });
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@v:x"), failure: lost("HTTP 502", true) });
     assert!(t.pending("@v:x").is_none());
     assert_eq!(kicks(&t, "@v:x"), 1);
 }
@@ -2692,28 +3121,25 @@ async fn failures_after_a_landed_kick_finish_as_kicked() {
 /// not-member result would count a kick that never happened.
 #[tokio::test]
 async fn removal_state_is_restored_when_nothing_was_sent() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
+    let mut t = T::joined("").await;
+    t.lapse();
     assert_eq!(t.pending("@u:x").unwrap().extra.removal, RemoveState::Sending);
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@u:x"), failure: lost("power_levels timed out", false) });
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@u:x"), failure: lost("power_levels timed out", false) });
     assert_eq!(t.pending("@u:x").unwrap().extra.removal, RemoveState::Idle);
     t.after(31_000);
     t.take();
-    t.e.on_result(ActionResult::NotMember { join: jr(&t, "@u:x") });
+    t.e.on_result(ActionResult::NotMember { join: t.jr("@u:x") });
     assert!(t.pending("@u:x").unwrap().left_at.is_some(), "a tombstone, not a counted kick");
     assert_eq!(kicks(&t, "@u:x"), 0);
 
     // A failure after the request left keeps it marked, and a retry then counts a gone user.
     t.feed(vec![join("@w:x", "$w", None)]).await;
-    t.after(61_000);
-    t.take();
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@w:x"), failure: lost("timed out", true) });
+    t.lapse();
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@w:x"), failure: lost("timed out", true) });
     assert_eq!(t.pending("@w:x").unwrap().extra.removal, RemoveState::Sending);
     t.after(31_000);
     t.take();
-    t.e.on_result(ActionResult::NotMember { join: jr(&t, "@w:x") });
+    t.e.on_result(ActionResult::NotMember { join: t.jr("@w:x") });
     assert!(t.pending("@w:x").is_none(), "finished as a kick");
     assert_eq!(kicks(&t, "@w:x"), 1);
 }
@@ -2722,10 +3148,8 @@ async fn removal_state_is_restored_when_nothing_was_sent() {
 /// entry, and the kick counts once.
 #[tokio::test]
 async fn leave_event_before_the_kick_result_counts_once() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
+    let mut t = T::joined("").await;
+    t.lapse();
     t.feed(vec![leave_by(BOT, "@u:x", "$l")]).await;
     assert!(t.pending("@u:x").is_some(), "the in-flight result decides");
     t.e.on_result(removed_result(&t, "@u:x", false));
@@ -2739,8 +3163,7 @@ async fn leave_event_before_the_kick_result_counts_once() {
 /// A pending user who leaves counts once as `left`, through a leave and rejoin loop.
 #[tokio::test]
 async fn a_pending_user_who_leaves_counts_once_as_left() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.feed(vec![leave("@u:x", "$l1")]).await;
     t.feed(vec![join("@u:x", "$j2", Some(Membership::Leave))]).await;
     t.feed(vec![leave("@u:x", "$l2")]).await;
@@ -2751,8 +3174,7 @@ async fn a_pending_user_who_leaves_counts_once_as_left() {
 /// Someone else's kick of a pending user counts as `removed_by_other`, not as the bot's kick.
 #[tokio::test]
 async fn another_users_kick_counts_as_removed_by_other() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.feed(vec![leave_by("@mod:x", "@u:x", "$l")]).await;
     let counts = t.e.store.stats(Some(&room())).unwrap();
     assert_eq!((counts.get("removed_by_other"), counts.get("left"), counts.get("kicked")), (Some(&1), None, None));
@@ -2761,8 +3183,7 @@ async fn another_users_kick_counts_as_removed_by_other() {
 /// A dry-run timeout counts `would_kick`, and no kick.
 #[tokio::test]
 async fn dry_run_timeout_counts_would_kick() {
-    let mut t = T::new("dry_run = true");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("dry_run = true").await;
     t.after(61_000);
     let counts = t.e.store.stats(Some(&room())).unwrap();
     assert_eq!((counts.get("timed_out"), counts.get("would_kick"), counts.get("kicked")), (Some(&1), Some(&1), None));
@@ -2803,9 +3224,7 @@ async fn implausible_stored_times_are_dropped_at_start() {
          INSERT INTO pending(room_id, user_id, join_event_id, joined_at, deadline, mode, required)
            VALUES ('!room:x', '@ok:x', '$d', {now}, {now} + 60000, 'any', 1);"
     ));
-    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let e = Engine::new(Arc::new(config("")), store, actions, Audit::noop(), rx).unwrap();
+    let e = engine_on(store);
     let mut users: Vec<&str> = e.entries.keys().map(|k| k.1.as_str()).collect();
     users.sort_unstable();
     assert_eq!(users, ["@ok:x"]);
@@ -2820,10 +3239,9 @@ async fn rate_limited_overflow_kick_is_not_challenged_when_the_raid_ends() {
     let joins: Vec<Ev> = (1..=4).map(|i| join(&format!("@u{i}:x"), &format!("$j{i}"), None)).collect();
     t.feed(joins).await;
     assert!(t.pending("@u4:x").unwrap().extra.overflow);
-    t.after(0);
-    t.take();
+    t.run(0);
     let limited = Failure::RateLimited { retry_after_ms: Some(30_000) };
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@u4:x"), failure: limited });
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@u4:x"), failure: limited });
     t.feed(vec![text("@u1:x", "$m1", "hi"), text("@u2:x", "$m2", "hi"), text("@u3:x", "$m3", "hi")]).await;
     assert!(!t.e.overflowing(&room()), "the raid is over");
     t.after(0);
@@ -2847,7 +3265,7 @@ async fn redecrypted_message_counts_once_across_scan_retries() {
         m
     };
     let verified = |t: &T, complete: bool| ActionResult::Verified {
-        join: jr(t, "@u:x"),
+        join: t.jr("@u:x"),
         events: vec![decrypted(), decrypted()],
         scan_complete: complete,
         scan_exhausted: false,
@@ -2876,14 +3294,8 @@ async fn a_history_scan_does_not_count_a_message_twice() {
     let edits: Vec<MessageEv> = (0..crate::store::MAX_SEEN).map(|i| message(format!("$e{i}"), true)).collect();
     t.feed(real.iter().chain(&edits).cloned().map(Ev::Message).collect()).await;
     t.feed(vec![Ev::Gap { room: room() }]).await;
-    t.after(61_000);
-    t.take();
-    let scan = ActionResult::Verified {
-        join: jr(&t, "@u:x"),
-        events: real.into_iter().chain(edits).collect(),
-        scan_complete: true,
-        scan_exhausted: false,
-    };
+    t.lapse();
+    let scan = verified(t.jr("@u:x"), real.into_iter().chain(edits).collect());
     t.e.on_result(scan);
     assert_eq!(t.pending("@u:x").map(|p| p.msg_count), Some(70), "70 messages, counted once each");
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
@@ -2906,12 +3318,10 @@ async fn unauthorised_commands_do_not_fill_the_replay_list() {
 /// is refused for lack of power.
 #[tokio::test]
 async fn refused_kick_with_a_ban_queued_sends_the_ban() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
+    let mut t = T::joined("").await;
+    t.lapse();
     t.e.execute(&uid(ADMIN), Cmd::Ban { user: uid("@u:x") }, Some(room()), &room()).await.unwrap();
-    t.e.on_result(ActionResult::NoPower { join: jr(&t, "@u:x"), banning: false });
+    t.e.on_result(ActionResult::NoPower { join: t.jr("@u:x"), banning: false });
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
 }
 
@@ -2919,11 +3329,9 @@ async fn refused_kick_with_a_ban_queued_sends_the_ban() {
 /// was lost.
 #[tokio::test]
 async fn bots_ban_event_finishes_the_entry() {
-    let mut t = T::new("ban_after = 1");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@u:x"), failure: lost("timed out", true) });
+    let mut t = T::joined("ban_after = 1").await;
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), true)]);
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@u:x"), failure: lost("timed out", true) });
     t.feed(vec![ban_by(BOT, "@u:x", "$b")]).await;
     assert!(t.pending("@u:x").is_none());
     assert_eq!(kicks(&t, "@u:x"), 1);
@@ -2937,8 +3345,7 @@ async fn notice_for_an_earlier_join_is_not_attached_after_a_rejoin() {
     t.after(0);
     let first = sent(&t, &["@u:x"], Some("$old"));
     t.feed(vec![leave("@u:x", "$l"), join("@u:x", "$j2", Some(Membership::Leave))]).await;
-    t.after(0);
-    t.take();
+    t.run(0);
     t.e.on_result(first);
     assert!(t.pending("@u:x").unwrap().challenge_event_id.is_none(), "the old notice is for the old join");
     assert!(!t.e.challenge_refs.contains_key(&OwnedEventId::try_from("$old").unwrap()));
@@ -3037,9 +3444,7 @@ async fn rows_ahead_of_the_clock_are_kept_and_skipped() {
         "INSERT INTO pending(room_id, user_id, join_event_id, joined_at, deadline, mode, required)
            VALUES ('!room:x', '@u:x', '$j', {ahead}, {now} + 60000, 'any', 1);"
     ));
-    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let e = Engine::new(Arc::new(config("")), store, actions, Audit::noop(), rx).unwrap();
+    let e = engine_on(store);
     assert!(e.entries.is_empty());
     assert_eq!(e.store.load_pending().unwrap().len(), 1);
 }
@@ -3058,9 +3463,7 @@ async fn deadlines_from_a_clock_jump_are_rebased_at_start() {
                   ('!room:x', '@week:x', '$c', {now}, {now} + {}, 'any', 1);",
         ms(config::MAX_TIMEOUT)
     ));
-    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let e = Engine::new(Arc::new(config("")), store, actions, Audit::noop(), rx).unwrap();
+    let e = engine_on(store);
     let grace = ms(config::RESTART_GRACE);
     let stored = e.store.load_pending().unwrap();
     for user in ["@month:x", "@years:x"] {
@@ -3086,9 +3489,7 @@ async fn far_deadlines_are_kept_when_the_clock_went_back() {
         "INSERT INTO pending(room_id, user_id, join_event_id, joined_at, deadline, mode, required)
            VALUES ('!room:x', '@month:x', '$a', {now}, {month}, 'any', 1);"
     ));
-    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let e = Engine::new(Arc::new(config("")), store, actions, Audit::noop(), rx).unwrap();
+    let e = engine_on(store);
     assert!(e.entries.is_empty(), "skipped in memory");
     let rows = e.store.load_pending().unwrap();
     assert_eq!((rows.len(), rows[0].deadline), (1, month), "and left alone on disk");
@@ -3103,8 +3504,8 @@ async fn clock_jump_ahead_keeps_kick_history() {
     assert_eq!(kicks(&t, "@u:x"), 1);
 }
 
-/// The saved cutoffs, not the wall clock, set how far pruning goes: a jump that moved the
-/// saved sync time too cannot empty the tables, and each run advances a cutoff by at most
+/// The saved prune clock, not the wall clock, sets how far pruning goes: a jump that moved the
+/// saved sync time too cannot empty the tables, and each run advances the clock by at most
 /// the time since the last run (a day at the first run after a start).
 #[tokio::test]
 async fn pruning_advances_at_real_time_speed() {
@@ -3114,45 +3515,55 @@ async fn pruning_advances_at_real_time_speed() {
     t.e.store.record_kick(&r, &u, now).unwrap();
     t.e.store.add_passed(&r, &u, now).unwrap();
     t.e.store.record_stat(now - 48 * DAY_MS, &r, "passed").unwrap();
-    let groups = [
-        ("prune_kicks_before", KICK_RETENTION_MS),
-        ("prune_passed_before", PASSED_RETENTION_MS),
-        ("prune_stats_before", ms(config::STATS_RETENTION)),
-    ];
-    for (key, retention) in groups {
-        t.e.store.set_meta(key, &(now - retention - 20 * DAY_MS).to_string()).unwrap();
-    }
-    t.e.clock_anchor = (now + 10 * KICK_RETENTION_MS, Instant::now());
+    t.e.store.set_meta("prune_clock", &(now - 20 * DAY_MS).to_string()).unwrap();
     t.after(10 * KICK_RETENTION_MS);
     assert_eq!(kicks(&t, "@u:x"), 1);
     assert!(t.e.store.is_passed(&r, &u).unwrap());
     assert_eq!(
         t.e.store.stats(Some(&r)).unwrap()["passed"],
         1,
-        "older than the retention, but the cutoff moved a day only"
+        "older than the retention, but the clock moved a day only"
     );
-    let cutoff = |t: &T, key: &str| t.e.store.meta(key).unwrap().unwrap().parse::<i64>().unwrap();
-    let first = cutoff(&t, "prune_stats_before");
-    assert_eq!(first, now - ms(config::STATS_RETENTION) - 19 * DAY_MS);
+    let clock = |t: &T| t.e.store.meta("prune_clock").unwrap().unwrap().parse::<i64>().unwrap();
+    let first = clock(&t);
+    assert_eq!(first, now - 19 * DAY_MS);
     t.e.last_prune = Instant::now().checked_sub(Duration::from_secs(6 * 3600));
     t.e.next_maintenance = Instant::now();
     t.after(10 * KICK_RETENTION_MS);
-    let advanced = cutoff(&t, "prune_stats_before") - first;
+    let advanced = clock(&t) - first;
     assert!((6 * 3600 * 1000..6 * 3600 * 1000 + 60_000).contains(&advanced), "{advanced}");
 }
 
-/// A bot that sees no traffic still prunes to the retention: the cutoff follows now.
+/// A bot that sees no traffic still prunes to the retention: the prune clock follows now.
 #[tokio::test]
 async fn a_quiet_bot_prunes_to_the_retention() {
     let mut t = T::new("");
     let now = now_ms();
     let stats = ms(config::STATS_RETENTION);
-    t.e.store.set_meta("prune_stats_before", &(now - stats - DAY_MS).to_string()).unwrap();
+    t.e.store.set_meta("prune_clock", &(now - DAY_MS).to_string()).unwrap();
     t.e.store.record_stat(now - stats - DAY_MS / 2, &room(), "old").unwrap();
     t.e.store.record_stat(now - stats + DAY_MS, &room(), "recent").unwrap();
     t.after(0);
     let left = t.e.store.stats(Some(&room())).unwrap();
     assert_eq!((left.contains_key("old"), left.contains_key("recent")), (false, true));
+}
+
+/// Corrupt negative times in meta are held at 0: `at - now` and `clock - retention` would
+/// overflow and abort the process on every start.
+#[tokio::test]
+async fn negative_meta_times_do_not_overflow() {
+    let store = Store::memory().unwrap();
+    store.set_meta("toggles", &format!(r#"{{"!room:x":{{"at":{},"enabled":true}}}}"#, i64::MIN)).unwrap();
+    store.set_meta("prune_clock", &i64::MIN.to_string()).unwrap();
+    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
+    let (_tx, rx) = mpsc::channel(1024);
+    let audit = Audit::start(None, None, Duration::from_secs(3600));
+    let mut e = Engine::new(Arc::new(config("")), store, actions, audit, rx).unwrap();
+    assert_eq!(e.toggles[&room()].at, 0);
+    let _ = e.next_wake();
+    e.prune_stored(now_ms());
+    let clock: i64 = e.store.meta("prune_clock").unwrap().unwrap().parse().unwrap();
+    assert!(clock >= 0, "{clock}");
 }
 
 /// Unreadable stored command IDs are reported to the log room.
@@ -3197,9 +3608,18 @@ async fn overflow_rejoin_goes_through_the_cap_check() {
 /// A moderator's kick still goes out after the room's checks were disabled.
 #[tokio::test]
 async fn moderator_kick_goes_out_in_a_disabled_room() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.feed(vec![text(ADMIN, "$c1", ".hallpass disable"), text(ADMIN, "$c2", ".hallpass kick @u:x")]).await;
+    t.take();
+    t.after(0);
+    assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
+}
+
+/// A moderator's `kick` stays a kick at `ban_after = 1`: the moderator may lack the ban level.
+#[tokio::test]
+async fn moderator_kick_does_not_escalate_to_a_ban() {
+    let mut t = T::joined("ban_after = 1").await;
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass kick @u:x")]).await;
     t.take();
     t.after(0);
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
@@ -3208,15 +3628,11 @@ async fn moderator_kick_goes_out_in_a_disabled_room() {
 /// A moderator's ban queued behind a kick goes out when the kick fails for good, once.
 #[tokio::test]
 async fn moderator_ban_survives_a_failed_kick() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
+    let mut t = T::joined("").await;
+    t.lapse();
     t.feed(vec![text(ADMIN, "$c", ".hallpass ban @u:x")]).await;
-    let failed = |t: &T| ActionResult::RemoveFailed {
-        join: t.e.entries[&T::key("@u:x")].join_ref(),
-        failure: Failure::Permanent("HTTP 404".into()),
-    };
+    let failed =
+        |t: &T| ActionResult::RemoveFailed { join: t.jr("@u:x"), failure: Failure::Permanent("HTTP 404".into()) };
     let r = failed(&t);
     t.e.on_result(r);
     assert_eq!(removes(&t.take()), vec![("@u:x".into(), true)]);
@@ -3244,8 +3660,7 @@ async fn right_answer_after_the_last_attempt_does_not_pass() {
 /// kick where the policy says ban.
 #[tokio::test]
 async fn an_unreadable_kick_history_stops_the_engine_before_the_removal() {
-    let mut t = T::new("ban_after = 2");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("ban_after = 2").await;
     t.take();
     t.e.store.exec("DROP TABLE kicks");
     t.after(61_000);
@@ -3328,10 +3743,8 @@ async fn disable_works_with_another_stored_key_invalid() {
 /// A kick that went out as the user passed does not count toward a ban.
 #[tokio::test]
 async fn kick_that_raced_a_pass_does_not_count() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
+    let mut t = T::joined("").await;
+    t.lapse();
     let r = removed_result(&t, "@u:x", false);
     t.feed(vec![text("@u:x", "$m", "hi")]).await;
     assert!(t.pending("@u:x").is_none());
@@ -3342,10 +3755,8 @@ async fn kick_that_raced_a_pass_does_not_count() {
 /// The result of a kick sent for the old join does not finish the rejoined entry.
 #[tokio::test]
 async fn old_kick_result_does_not_finish_a_rejoin() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
+    let mut t = T::joined("").await;
+    t.lapse();
     let r = removed_result(&t, "@u:x", false);
     t.feed(vec![leave("@u:x", "$l"), join("@u:x", "$j2", Some(Membership::Leave))]).await;
     t.e.on_result(r);
@@ -3362,8 +3773,7 @@ async fn bot_removed_mid_raid_ends_the_episode_quietly() {
     t.feed((1..=5).map(|i| join(&format!("@u{i}:x"), &format!("$j{i}"), None)).collect()).await;
     assert!(t.e.overflowing(&room()));
     t.feed(vec![Ev::BotLeft { room: room() }]).await;
-    t.e.audit.flush().await;
-    let reqs = t.take();
+    let reqs = t.flushed().await;
     assert!(!notices(&reqs).iter().any(|n| n.1.contains("raid over")), "{reqs:?}");
 }
 
@@ -3388,8 +3798,7 @@ async fn deferred_code_notices_get_the_wait_back() {
     set_cap(&mut t, 1000);
     let n = CHALLENGE_CHUNK * MAX_CODE_NOTICES_PER_WINDOW + 1;
     t.feed((0..n).map(|i| join(&format!("@u{i}:x"), &format!("$j{i}"), None)).collect()).await;
-    t.after(0);
-    t.take();
+    t.run(0);
     // As if the held-back notice had waited 10 s.
     let last = format!("@u{}:x", n - 1);
     let early = t.pending(&last).unwrap().deadline - 10_000;
@@ -3404,8 +3813,7 @@ async fn deferred_code_notices_get_the_wait_back() {
 /// A batch handled twice (leave, then rejoin) leaves the user live, on the same deadline.
 #[tokio::test]
 async fn replayed_leave_and_rejoin_keeps_the_user_live() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     let batch = || vec![leave("@u:x", "$l"), join("@u:x", "$j2", Some(Membership::Leave))];
     t.feed(batch()).await;
     let deadline = t.pending("@u:x").unwrap().deadline;
@@ -3414,22 +3822,19 @@ async fn replayed_leave_and_rejoin_keeps_the_user_live() {
     assert!(p.left_at.is_none());
     assert_eq!(p.deadline, deadline);
     assert_eq!(t.e.rooms[&room()].live, 1);
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), false)]);
 }
 
 /// A user who rejoins while checks are off is live again once they are back on.
 #[tokio::test]
 async fn rejoin_in_a_disabled_room_is_tracked() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.feed(vec![leave("@u:x", "$l")]).await;
     t.feed(vec![text(ADMIN, "$c1", ".hallpass disable")]).await;
     t.feed(vec![join("@u:x", "$j2", Some(Membership::Leave))]).await;
     t.feed(vec![text(ADMIN, "$c2", ".hallpass enable")]).await;
     t.take();
-    t.after(61_000);
-    assert_eq!(removes(&t.take()), vec![("@u:x".into(), false)]);
+    assert_eq!(removes(&t.lapse()), vec![("@u:x".into(), false)]);
 }
 
 /// A rejoin starts a new removal reason: an overflow user readmitted under the cap is
@@ -3451,16 +3856,14 @@ async fn rejoin_clears_the_failure_reason() {
 /// A permanent failure after an earlier request that may have landed counts as a kick.
 #[tokio::test]
 async fn permanent_failure_after_a_possibly_landed_request_counts() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(61_000);
-    t.take();
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@u:x"), failure: lost("timed out", true) });
+    let mut t = T::joined("").await;
+    t.lapse();
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@u:x"), failure: lost("timed out", true) });
     t.after(31_000);
     t.take();
     assert_eq!(t.pending("@u:x").unwrap().extra.removal, RemoveState::Sent);
     let permanent = Failure::Permanent("HTTP 403: Forbidden".into());
-    t.e.on_result(ActionResult::RemoveFailed { join: jr(&t, "@u:x"), failure: permanent });
+    t.e.on_result(ActionResult::RemoveFailed { join: t.jr("@u:x"), failure: permanent });
     assert!(t.pending("@u:x").is_none());
     assert_eq!(kicks(&t, "@u:x"), 1);
 }
@@ -3593,6 +3996,9 @@ async fn requests_wait_for_the_commit() {
                 Box::pin(async move {
                     t.feed(vec![join("@u:x", "$j", None), Ev::Gap { room: room() }]).await;
                     t.after(0);
+                    // The gap's room scan did not reach @u:x: Verify is next.
+                    let (id, _) = one_scan(t.take());
+                    t.e.on_result(ActionResult::RoomScanned { room: room(), id, events: vec![], reached: vec![] });
                     t.e.synced_until = now_ms() + 61_000;
                 })
             },
@@ -3607,7 +4013,7 @@ async fn requests_wait_for_the_commit() {
         Held {
             name: "invite answer",
             setup: NONE,
-            act: |t| Box::pin(async move { t.e.on_invite(room(), Some(&uid(ADMIN))) }),
+            act: |t| Box::pin(async move { t.e.on_invite(room(), Some(&uid(ADMIN)), false) }),
             want: |_, reqs| reqs.iter().any(|r| matches!(r, Request::Invite { accept: true, .. })),
         },
         Held {
@@ -3704,12 +4110,11 @@ async fn the_first_room_check_joins_after_the_batch_commits() {
 /// Nothing is sent once a write has failed: a request would outrun the rolled-back state.
 #[tokio::test]
 async fn nothing_is_sent_after_a_failed_write() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.take();
     t.e.fail("disk full", false);
     t.e.flush_challenges();
-    t.e.on_invite(room(), Some(&uid(ADMIN)));
+    t.e.on_invite(room(), Some(&uid(ADMIN)), false);
     t.e.check_rooms().await;
     t.e.redact_challenge_if_unused(&room(), "$c".try_into().unwrap());
     assert!(t.take().is_empty());
@@ -3763,8 +4168,7 @@ async fn a_failed_config_reload_undoes_the_loaded_rows() {
 /// Putting the room back (a typo fixed) brings them back.
 #[tokio::test]
 async fn a_room_dropped_on_reload_keeps_its_rows() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     let mut none = config("");
     none.rooms.clear();
     t.e.reload_config(none).await.unwrap();
@@ -3779,8 +4183,7 @@ async fn a_room_dropped_on_reload_keeps_its_rows() {
 /// history before a kick: the user may have answered while nobody was watching.
 #[tokio::test]
 async fn rows_loaded_late_get_a_history_check() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     assert!(!t.pending("@u:x").unwrap().needs_verify);
     let mut none = config("");
     none.rooms.clear();
@@ -3796,9 +4199,7 @@ async fn rows_loaded_late_get_a_history_check() {
            VALUES ('!room:x', '@late:x', '$a', {now} - 120000, {now} - 60000, 'any', 1),
                   ('!room:x', '@fine:x', '$b', {now}, {now} + 60000, 'any', 1);"
     ));
-    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let e = Engine::new(Arc::new(config("")), store, actions, Audit::noop(), rx).unwrap();
+    let e = engine_on(store);
     assert!(e.entries[&T::key("@late:x")].p.needs_verify, "overdue at the start");
     assert!(!e.entries[&T::key("@fine:x")].p.needs_verify);
 }
@@ -3813,9 +4214,7 @@ async fn rows_of_an_unwatched_room_are_kept_at_start() {
            VALUES ('!typo:x', '@a:x', '$a', {now}, {now} + 60000, 'any', 1),
                   ('!room:x', '@b:x', '$b', {now}, {now} + 60000, 'any', 1);"
     ));
-    let (actions, _rec) = Actions::recording(BOT.try_into().unwrap());
-    let (_tx, rx) = mpsc::channel(1024);
-    let e = Engine::new(Arc::new(config("")), store, actions, Audit::noop(), rx).unwrap();
+    let e = engine_on(store);
     assert_eq!(e.entries.keys().map(|k| k.1.as_str()).collect::<Vec<_>>(), ["@b:x"]);
     assert_eq!(e.store.load_pending().unwrap().len(), 2);
 }
@@ -3922,10 +4321,8 @@ async fn leaving_dry_run_by_reload_notifies_joiners_and_restarts_the_clock() {
 
 #[tokio::test]
 async fn leaving_dry_run_by_set_notifies_joiners_and_restarts_the_clock() {
-    let mut t = T::new("dry_run = true");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
-    t.after(0);
-    t.take();
+    let mut t = T::joined("dry_run = true").await;
+    t.run(0);
     t.e.reschedule(&T::key("@u:x"), now_ms() + 5_000);
 
     t.feed(vec![text(ADMIN, "$c1", ".hallpass set dry_run off")]).await;
@@ -3937,8 +4334,7 @@ async fn leaving_dry_run_by_set_notifies_joiners_and_restarts_the_clock() {
 /// With notices off there is nothing to post; the joiner still gets the full timeout.
 #[tokio::test]
 async fn leaving_dry_run_without_notices_only_restarts_the_clock() {
-    let mut t = T::new("dry_run = true\nnotify = false");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("dry_run = true\nnotify = false").await;
     t.e.reschedule(&T::key("@u:x"), now_ms() + 5_000);
     t.feed(vec![text(ADMIN, "$c1", ".hallpass set dry_run off")]).await;
     assert!(t.pending("@u:x").unwrap().deadline >= now_ms() + 59_000);
@@ -3959,8 +4355,7 @@ async fn a_challenge_that_never_posted_drops_the_entry_instead_of_kicking() {
     }
     t.take();
     t.after(61_000);
-    t.e.audit.flush().await;
-    let reqs = t.take();
+    let reqs = t.flushed().await;
     assert!(removes(&reqs).is_empty(), "{reqs:?}");
     assert!(t.pending("@u:x").is_none());
     let lines = log_lines(&reqs);
@@ -3969,8 +4364,7 @@ async fn a_challenge_that_never_posted_drops_the_entry_instead_of_kicking() {
 
 #[tokio::test]
 async fn a_moderators_kick_goes_out_even_when_the_challenge_never_posted() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.after(0);
     for _ in 0..=MAX_CHALLENGE_RETRIES {
         t.e.on_result(sent(&t, &["@u:x"], None));
@@ -3990,7 +4384,7 @@ async fn a_history_scan_that_keeps_failing_drops_the_entry_instead_of_kicking() 
     t.feed(vec![join("@u:x", "$j", None), Ev::Gap { room: room() }]).await;
     t.after(61_000);
     let incomplete = |t: &T| ActionResult::Verified {
-        join: jr(t, "@u:x"),
+        join: t.jr("@u:x"),
         events: vec![],
         scan_complete: false,
         scan_exhausted: false,
@@ -4003,8 +4397,7 @@ async fn a_history_scan_that_keeps_failing_drops_the_entry_instead_of_kicking() 
     t.take();
     let r = incomplete(&t);
     t.e.on_result(r);
-    t.e.audit.flush().await;
-    let reqs = t.take();
+    let reqs = t.flushed().await;
     assert!(removes(&reqs).is_empty(), "{reqs:?}");
     assert!(t.pending("@u:x").is_none());
     let lines = log_lines(&reqs);
@@ -4013,8 +4406,7 @@ async fn a_history_scan_that_keeps_failing_drops_the_entry_instead_of_kicking() 
 
 #[tokio::test]
 async fn a_moderators_kick_goes_out_even_when_history_is_unreadable() {
-    let mut t = T::new("");
-    t.feed(vec![join("@u:x", "$j", None)]).await;
+    let mut t = T::joined("").await;
     t.feed(vec![text(ADMIN, "$c1", ".hallpass kick @u:x")]).await;
     // A gap after the command marks the entry for a history check again.
     t.feed(vec![Ev::Gap { room: room() }]).await;
@@ -4022,7 +4414,7 @@ async fn a_moderators_kick_goes_out_even_when_history_is_unreadable() {
     t.take();
     for _ in 0..=MAX_SCAN_RETRIES {
         t.e.on_result(ActionResult::Verified {
-            join: jr(&t, "@u:x"),
+            join: t.jr("@u:x"),
             events: vec![],
             scan_complete: false,
             scan_exhausted: false,
@@ -4048,20 +4440,17 @@ async fn a_room_upgrade_drops_pending_users_and_stops_challenges() {
     t.take();
 
     t.feed(vec![tombstone(Some("!new:x"))]).await;
-    t.e.audit.flush().await;
-    let reqs = t.take();
+    let reqs = t.flushed().await;
     assert!(t.pending("@u:x").is_none() && t.pending("@v:x").is_none());
     assert!(t.e.store.load_pending().unwrap().is_empty());
     let lines = log_lines(&reqs);
     let upgraded: Vec<_> = lines.iter().filter(|l| l.contains("[error]") && l.contains("room upgraded")).collect();
     assert!(upgraded.len() == 1 && upgraded[0].contains("!new:x") && upgraded[0].contains("config"), "{lines:?}");
 
-    t.after(61_000);
-    assert!(removes(&t.take()).is_empty(), "nobody is kicked");
+    assert!(removes(&t.lapse()).is_empty(), "nobody is kicked");
     t.feed(vec![join("@w:x", "$w", None)]).await;
     assert!(t.pending("@w:x").is_none(), "no challenge in a closed room");
-    t.after(61_000);
-    assert!(removes(&t.take()).is_empty());
+    assert!(removes(&t.lapse()).is_empty());
     // A second event, or the restart check finding it again, says nothing more.
     t.feed(vec![tombstone(Some("!new:x"))]).await;
     t.e.audit.flush().await;
@@ -4086,8 +4475,7 @@ async fn the_first_room_check_finds_an_upgraded_room() {
     t.take();
     t.e.test.tombstones.insert(room(), Some("!new:x".try_into().unwrap()));
     t.e.check_rooms().await;
-    t.e.audit.flush().await;
-    let reqs = t.take();
+    let reqs = t.flushed().await;
     assert!(t.pending("@u:x").is_none());
     assert!(log_lines(&reqs).iter().any(|l| l.contains("room upgraded") && l.contains("!new:x")));
     assert!(
@@ -4118,7 +4506,7 @@ async fn preview_renders_the_room_texts() {
     let r = ask(&mut t, "$p2", "preview main kickmsg").await;
     assert_eq!(r, "preview of kickmsg in main:\nBye");
     let r = ask(&mut t, "$p3", "preview fullmsg").await;
-    assert!(r.starts_with("preview of fullmsg in main:\nBye\n") && r.contains("kickmsg"), "{r}");
+    assert!(r.starts_with(&format!("preview of fullmsg in main:\n{}\n", config::OVERFLOW_REASON)), "{r}");
     let r = ask(&mut t, "$p4", "preview groupmsg").await;
     assert!(r.contains("never posted in mode code"), "{r}");
     let r = ask(&mut t, "$p5", "preview passmsg").await;
@@ -4153,8 +4541,7 @@ fn welcomes(reqs: &[Request]) -> Vec<(String, Vec<String>)> {
 async fn pass_message_follows_an_answer_only() {
     let mut t = T::new("pass_template = \"Welcome {user}, see {time}!\"");
     t.feed(vec![join("@u:x", "$j1", None), join("@v:x", "$j2", None), join("@w:x", "$j3", None)]).await;
-    t.after(0);
-    t.take();
+    t.run(0);
     t.feed(vec![text("@u:x", "$m1", "hello")]).await;
     assert!(welcomes(&t.take()).is_empty(), "it waits for the batch window");
     t.after(0);
@@ -4176,8 +4563,7 @@ async fn pass_messages_are_batched_and_bounded() {
     let n = 2 * CHALLENGE_CHUNK + 10;
     let users: Vec<String> = (0..n).map(|i| format!("@u{i}:x")).collect();
     t.feed(users.iter().enumerate().map(|(i, u)| join(u, &format!("$j{i}"), None)).collect()).await;
-    t.after(0);
-    t.take();
+    t.run(0);
     t.feed(users.iter().enumerate().map(|(i, u)| text(u, &format!("$m{i}"), "hi")).collect()).await;
     t.feed(vec![leave("@u0:x", "$l0")]).await;
     t.after(0);
@@ -4212,6 +4598,20 @@ fn long_pass_messages_name_fewer_users() {
     assert!(render_welcome(&heavy, &users[..n]).0.len() <= MAX_WELCOME_BYTES);
     assert_eq!(welcome_chunk_len(&"{user}".repeat(2000), &users), 1, "never none");
     assert_eq!(welcome_chunk_len("x", &users[..0]), 0);
+}
+
+/// Code notices of 2,000-byte lines hold fewer users, so plain plus HTML stays postable.
+#[test]
+fn long_code_notices_name_fewer_users() {
+    let row = |len: usize| ((), "x".repeat(len), "y".repeat(len));
+    let short: Vec<_> = (0..CHALLENGE_CHUNK + 3).map(|_| row(50)).collect();
+    assert_eq!(notice_chunk_len(&short), CHALLENGE_CHUNK);
+    let long: Vec<_> = (0..CHALLENGE_CHUNK).map(|_| row(2000)).collect();
+    let n = notice_chunk_len(&long);
+    assert!((1..CHALLENGE_CHUNK).contains(&n), "{n}");
+    assert!(n * 4005 <= MAX_WELCOME_BYTES);
+    assert_eq!(notice_chunk_len(&[row(40_000)]), 1, "never none");
+    assert_eq!(notice_chunk_len::<()>(&[]), 0);
 }
 
 /// The log room gets one summary a day at `daily_summary`; a restart neither repeats nor
@@ -4954,8 +5354,7 @@ async fn a_second_rename_within_the_cooldown_is_warned_not_fixed() {
     t.feed(vec![bot_member("$r1", Some("A"))]).await;
     t.feed(vec![bot_member("$r2", Some("B"))]).await;
     t.feed(vec![bot_member("$r3", Some("C"))]).await;
-    t.e.audit.flush().await;
-    let reqs = t.take();
+    let reqs = t.flushed().await;
     assert_eq!(set_nicks(&reqs), [(ROOM.to_owned(), Some("Hallpass".to_owned()))], "one change");
     let lines = log_lines(&reqs);
     let warns: Vec<_> = lines.iter().filter(|l| l.contains("changed again within 60s")).collect();
@@ -5078,8 +5477,7 @@ async fn dry_run_logs_one_join_line_and_a_would_kick() {
     log_room(&mut t);
     t.feed(vec![join("@u:x", "$j", None)]).await;
     t.after(5_000);
-    t.e.audit.flush().await;
-    let reqs = t.take();
+    let reqs = t.flushed().await;
     assert!(challenges(&reqs).is_empty());
     assert_eq!(
         log_lines(&reqs),
@@ -5296,6 +5694,7 @@ async fn a_late_result_for_an_old_nick_resends_the_current_one() {
 async fn a_rename_within_the_cooldown_is_put_back_when_it_ends() {
     let past = || Instant::now().checked_sub(config::NICK_FIX_COOLDOWN + Duration::from_secs(1)).unwrap();
     let mut t = T::new("nick = \"Hallpass\"");
+    log_room(&mut t);
     t.feed(vec![bot_member("$r1", Some("A"))]).await;
     t.feed(vec![bot_member("$r2", Some("B"))]).await;
     assert_eq!(set_nicks(&t.take()).len(), 1, "one fix inside the cooldown");
@@ -5306,6 +5705,11 @@ async fn a_rename_within_the_cooldown_is_put_back_when_it_ends() {
     assert_eq!(set_nicks(&t.take()), [(ROOM.to_owned(), Some("Hallpass".to_owned()))]);
     t.e.fix_nicks();
     assert!(set_nicks(&t.take()).is_empty(), "sent once");
+    t.feed(vec![bot_member("$r2b", Some("B2"))]).await;
+    t.e.audit.flush().await;
+    let lines = log_lines(&t.take());
+    let warns = lines.iter().filter(|l| l.contains("changed again")).count();
+    assert_eq!(warns, 1, "a running fight warns once: {lines:?}");
 
     t.feed(vec![bot_member("$r3", Some("C"))]).await;
     t.feed(vec![bot_member("$r4", Some("Hallpass"))]).await;
@@ -5372,6 +5776,22 @@ async fn removal_by_other_redacts_messages() {
     assert!(redacted(&t.take()).is_empty());
 }
 
+/// Answers after `max_attempts` change no counter, yet `redact_on_removal` still covers them.
+#[tokio::test]
+async fn removal_redacts_answers_past_max_attempts() {
+    let mut t = T::new(
+        "mode = \"phrase\"\nphrase = \"open sesame\"\nmax_attempts = 1\nredact_on_removal = true\nredact_challenge = false",
+    );
+    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.feed(vec![join("@u:x", "$j", None)]).await;
+    t.feed(vec![text("@u:x", "$m1", "no"), text("@u:x", "$m2", "nope"), text("@u:x", "$m3", "still no")]).await;
+    t.take();
+    t.feed(vec![leave_by(ADMIN, "@u:x", "$k")]).await;
+    let mut ids = redacted(&t.take());
+    ids.sort();
+    assert_eq!(ids, ["$m1", "$m2", "$m3"]);
+}
+
 /// Off by default, and a user who leaves on their own keeps their messages.
 #[tokio::test]
 async fn removal_redaction_needs_setting_and_other_sender() {
@@ -5396,6 +5816,99 @@ async fn removal_redaction_skipped_in_dry_run() {
     t.take();
     t.feed(vec![leave_by(ADMIN, "@u:x", "$k")]).await;
     assert!(redacted(&t.take()).is_empty());
+}
+
+const REDACT_ON_REMOVAL: &str = "mode = \"count\"\ncount = 5\nredact_on_removal = true\nredact_challenge = false";
+
+/// A removal in the first batch comes before `check_rooms` reads the bot's powers: they are read
+/// first, so the messages go when the bot may redact and stay when it may not.
+#[tokio::test]
+async fn removal_before_the_first_power_read_redacts_when_the_bot_may() {
+    for (bot_level, want) in [(100, vec!["$m1"]), (0, vec![])] {
+        let mut t = T::new(REDACT_ON_REMOVAL);
+        t.e.test.room_power_levels.insert(room(), bot_levels(bot_level, 50, 50));
+        t.feed(vec![join("@u:x", "$j", None), text("@u:x", "$m1", "spam")]).await;
+        assert!(t.e.rooms[&room()].powers.is_none(), "not read yet");
+        t.take();
+        t.feed(vec![leave_by(ADMIN, "@u:x", "$k")]).await;
+        assert_eq!(redacted(&t.take()), want, "bot at {bot_level}");
+        assert!(t.e.rooms[&room()].powers.is_some());
+    }
+}
+
+/// What a removal redacted is forgotten: a rejoin and a second removal redact only newer messages.
+#[tokio::test]
+async fn second_removal_redacts_only_messages_since_the_rejoin() {
+    let mut t = T::new(REDACT_ON_REMOVAL);
+    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.feed(vec![join("@u:x", "$j", None), text("@u:x", "$m1", "spam")]).await;
+    t.take();
+    t.feed(vec![leave_by(ADMIN, "@u:x", "$k")]).await;
+    assert_eq!(redacted(&t.take()), ["$m1"]);
+    let x = &t.pending("@u:x").unwrap().extra;
+    assert!(x.seen.is_empty() && x.sent.is_empty() && x.utd.is_empty());
+    t.feed(vec![join("@u:x", "$j2", Some(Membership::Leave)), text("@u:x", "$m2", "more spam")]).await;
+    t.take();
+    t.feed(vec![leave_by(ADMIN, "@u:x", "$k2")]).await;
+    assert_eq!(redacted(&t.take()), ["$m2"]);
+}
+
+/// A moderator's `kick` redacts through the bot only when the moderator has the room's redact
+/// level; the kick itself goes out either way, and the reply says when the messages stay.
+#[tokio::test]
+async fn moderator_kick_redacts_only_with_the_redact_level() {
+    for (redact_level, want) in [(50, vec!["$m1"]), (80, vec![])] {
+        let mut t = T::new(REDACT_ON_REMOVAL);
+        t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+        t.e.test.powers.insert(uid("@mod:x"), 50);
+        t.e.test.powers.insert(uid("@u:x"), 0);
+        t.e.test.room_power_levels.insert(room(), bot_levels(100, 10, redact_level));
+        t.feed(vec![join("@u:x", "$j", None), text("@u:x", "$m1", "spam")]).await;
+        t.feed(vec![text("@mod:x", "$c", ".hallpass kick @u:x")]).await;
+        let said = notices(&t.take()).iter().any(|(_, b)| b.contains("redact level"));
+        assert_eq!(said, want.is_empty(), "redact level {redact_level}");
+        t.after(0);
+        assert_eq!(removes(&t.take()), [("@u:x".into(), false)]);
+        let r = removed_result(&t, "@u:x", false);
+        t.e.on_result(r);
+        assert_eq!(redacted(&t.take()), want, "redact level {redact_level}");
+    }
+}
+
+/// A kick from a client redacts only when the kicker has the room's redact level.
+#[tokio::test]
+async fn client_kick_redacts_only_with_the_redact_level() {
+    for (redact_level, want) in [(50, vec!["$m1"]), (80, vec![])] {
+        let mut t = T::new(REDACT_ON_REMOVAL);
+        t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+        t.e.test.powers.insert(uid("@mod:x"), 50);
+        t.e.test.room_power_levels.insert(room(), bot_levels(100, 10, redact_level));
+        t.feed(vec![join("@u:x", "$j", None), text("@u:x", "$m1", "spam")]).await;
+        t.take();
+        t.feed(vec![leave_by("@mod:x", "@u:x", "$l")]).await;
+        assert_eq!(redacted(&t.take()), want, "redact level {redact_level}");
+    }
+}
+
+/// A `ban` command for a user who already left redacts what the bot saw, once, like a ban from
+/// a client; a moderator without the redact level bans without redacting.
+#[tokio::test]
+async fn ban_command_for_a_user_who_left_redacts_once() {
+    for (who, redact_level, want) in [(ADMIN, 50, vec!["$m1"]), ("@mod:x", 50, vec!["$m1"]), ("@mod:x", 80, vec![])] {
+        let mut t = T::new(REDACT_ON_REMOVAL);
+        t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+        t.e.test.powers.insert(uid("@mod:x"), 50);
+        t.e.test.powers.insert(uid("@u:x"), 0);
+        t.e.test.room_power_levels.insert(room(), bot_levels(100, 10, redact_level));
+        t.feed(vec![join("@u:x", "$j", None), text("@u:x", "$m1", "spam"), leave_by("@u:x", "@u:x", "$l")]).await;
+        t.take();
+        t.feed(vec![text(who, "$c", ".hallpass ban @u:x")]).await;
+        let reqs = t.take();
+        assert_eq!(moderates(&reqs), [("@u:x".to_owned(), true)], "{who}");
+        assert_eq!(redacted(&reqs), want, "{who} at {redact_level}");
+        t.feed(vec![text(who, "$c2", ".hallpass ban @u:x")]).await;
+        assert!(redacted(&t.take()).is_empty(), "once per join");
+    }
 }
 
 /// `disable 6h` turns checks off, saves the reversal, and turns them on when it is due,
@@ -5429,13 +5942,33 @@ async fn timed_disable_turns_back_on() {
 async fn untimed_change_cancels_timed_toggle() {
     for cmd in [".hallpass enable", ".hallpass set enabled on", ".hallpass reset"] {
         let mut t = T::new("");
-        t.feed(vec![text(ADMIN, "$c1", ".hallpass enable 1h")]).await;
+        t.feed(vec![text(ADMIN, "$c1", ".hallpass disable 1h")]).await;
         assert_eq!(t.e.toggles.len(), 1, "{cmd}");
         t.feed(vec![text(ADMIN, "$c2", cmd)]).await;
         assert!(t.e.toggles.is_empty(), "{cmd}");
         t.after(2 * 3_600_000);
         assert!(t.e.policy(&room()).enabled, "{cmd}");
     }
+}
+
+/// A timed toggle that changes nothing sets no timer: `disable 1h` on a disabled room must
+/// not turn it on an hour later.
+#[tokio::test]
+async fn timed_toggle_to_the_current_state_sets_no_timer() {
+    let mut t = T::new("");
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass disable")]).await;
+    t.feed(vec![text(ADMIN, "$c2", ".hallpass disable 1h")]).await;
+    assert!(t.e.toggles.is_empty());
+    t.after(2 * 3_600_000);
+    assert!(!t.e.policy(&room()).enabled);
+
+    // A second `disable 6h` keeps the first timer running.
+    let mut t = T::new("");
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass disable 6h")]).await;
+    t.feed(vec![text(ADMIN, "$c2", ".hallpass disable 6h")]).await;
+    assert_eq!(t.e.toggles.len(), 1);
+    t.after(6 * 3_600_000 + 1000);
+    assert!(t.e.policy(&room()).enabled);
 }
 
 /// A moderator's `kick` command counts as a removal by another; an unban does not.
@@ -5446,8 +5979,7 @@ async fn removal_redaction_by_command_not_by_unban() {
     t.feed(vec![join("@u:x", "$j", None)]).await;
     t.feed(vec![text("@u:x", "$m1", "spam")]).await;
     t.feed(vec![text(ADMIN, "$c", ".hallpass kick @u:x")]).await;
-    t.after(0);
-    t.take();
+    t.run(0);
     let r = removed_result(&t, "@u:x", false);
     t.e.on_result(r);
     assert_eq!(redacted(&t.take()), ["$m1"]);
@@ -5463,6 +5995,72 @@ async fn removal_redaction_by_command_not_by_unban() {
     unban.prev = Some(Membership::Ban);
     t.feed(vec![Ev::Member(unban)]).await;
     assert!(redacted(&t.take()).is_empty());
+}
+
+/// A reload that changes `enabled` in the file cancels a timed toggle; one that keeps it does not.
+#[tokio::test]
+async fn file_edit_of_enabled_cancels_timed_toggle() {
+    let mut t = T::new("");
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass disable 1h")]).await;
+    t.e.reload_config(config("")).await.unwrap();
+    assert_eq!(t.e.toggles.len(), 1, "unchanged file keeps it");
+    let mut cfg = config("");
+    cfg.rooms[0].policy.enabled = Some(false);
+    t.e.reload_config(cfg).await.unwrap();
+    assert!(t.e.toggles.is_empty());
+    assert_eq!(t.e.store.meta("toggles").unwrap().as_deref(), Some("{}"));
+    t.after(2 * 3_600_000);
+    assert!(!t.e.policy(&room()).enabled);
+}
+
+/// A reload that ends a timed `disable` also deletes the stored `enabled`, so the file's
+/// value applies. Other stored keys stay.
+#[tokio::test]
+async fn file_edit_of_enabled_clears_stored_enabled() {
+    let mut t = T::new("");
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass set timeout 5m")]).await;
+    t.feed(vec![text(ADMIN, "$c2", ".hallpass disable 6h")]).await;
+    assert!(!t.e.policy(&room()).enabled);
+    let mut cfg = config("");
+    cfg.rooms[0].policy.enabled = Some(true);
+    t.e.reload_config(cfg).await.unwrap();
+    assert!(t.e.toggles.is_empty());
+    assert!(t.e.policy(&room()).enabled);
+    let stored = t.e.store.overrides(&room()).unwrap().unwrap();
+    assert_eq!(stored.enabled, None);
+    assert_eq!(stored.timeout, Some(Duration::from_secs(300)));
+    t.after(7 * 3_600_000);
+    assert!(t.e.policy(&room()).enabled, "stays on after the old reversal time");
+}
+
+/// A timed reversal turns checks back on even when the stored layer no longer validates,
+/// and keeps the other stored keys.
+#[tokio::test]
+async fn timed_reversal_works_with_invalid_stored_layer() {
+    let mut t = T::new("");
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass disable 1h")]).await;
+    let bad = PolicyLayer { enabled: Some(false), timeout: Some(Duration::from_secs(1)), ..PolicyLayer::default() };
+    t.e.store.set_overrides(&room(), &bad).unwrap();
+    t.after(2 * 3_600_000);
+    assert!(t.e.policy(&room()).enabled);
+    assert!(t.e.toggles.is_empty());
+    let stored = t.e.store.overrides(&room()).unwrap().unwrap();
+    assert_eq!(stored.enabled, None, "back to the file's value");
+    assert_eq!(stored.timeout, Some(Duration::from_secs(1)));
+}
+
+/// A reversal back to the file's value stores no `enabled`, so a later edit of the file
+/// applies on reload.
+#[tokio::test]
+async fn timed_reversal_leaves_the_file_value_in_charge() {
+    let mut t = T::new("");
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass disable 1h")]).await;
+    t.after(2 * 3_600_000);
+    assert!(t.e.policy(&room()).enabled);
+    let mut cfg = config("");
+    cfg.rooms[0].policy.enabled = Some(false);
+    t.e.reload_config(cfg).await.unwrap();
+    assert!(!t.e.policy(&room()).enabled);
 }
 
 /// A `set` that fails validation keeps the timed reversal.
@@ -5485,5 +6083,6 @@ async fn timed_toggle_of_unwatched_room_is_stored() {
     t.e.cfg = Arc::new(cfg);
     t.after(2 * 3_600_000);
     assert!(t.e.toggles.is_empty());
-    assert_eq!(t.e.store.overrides(&room()).unwrap().unwrap().enabled, Some(true));
+    let stored = t.e.store.overrides(&room()).unwrap();
+    assert_eq!(stored.and_then(|l| l.enabled), None, "the stored disable is gone");
 }

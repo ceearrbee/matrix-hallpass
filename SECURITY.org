@@ -19,5 +19,7 @@ You should get a reply within 14 days. A fix and an advisory are published toget
 
 Known limits listed in the README are not vulnerabilities, but a way to exploit one in a way the README doesn't describe is.
 
+A remote event that panics the bot is in scope. Release builds abort on a panic, and the bot replays the same sync batch on restart, so one such event restarts it until systemd gives up (~StartLimitBurst=15~ in 2 hours).
+
 * Dependencies
 ~cargo deny check~ runs in CI. Ignored advisories, and why, are listed in ~deny.toml~.

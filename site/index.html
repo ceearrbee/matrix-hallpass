@@ -99,7 +99,7 @@ accounts don't work.</p>
 
 <h2>Install</h2>
 <pre><code>podman run -it --rm -v matrix-hallpass-data:/data:Z \
-  ghcr.io/ceearrbee/matrix-hallpass:0.1.0 setup</code></pre>
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc1 setup</code></pre>
 <p>The wizard logs in, sets up cross-signing and writes the config. Run the bot with the Quadlet or
 systemd unit in <code>deploy/</code>, invite it to each room and give it kick and redact power.
 <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/install.org">docs/install.org</a> has the rest: rate limits, secrets, exit codes.</p>

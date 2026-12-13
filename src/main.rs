@@ -394,6 +394,36 @@ async fn run(
 mod tests {
     use super::*;
 
+    /// The image tag in the docs, the Quadlet unit and the landing page, and the
+    /// Containerfile's default version, follow Cargo.toml, so a version bump updates them.
+    #[test]
+    fn published_files_name_this_version() {
+        let v = env!("CARGO_PKG_VERSION");
+        let image = format!("ghcr.io/ceearrbee/matrix-hallpass:{v}");
+        for (name, text) in [
+            ("README.org", include_str!("../README.org")),
+            ("docs/install.org", include_str!("../docs/install.org")),
+            ("deploy/matrix-hallpass.container", include_str!("../deploy/matrix-hallpass.container")),
+            ("site/index.html", include_str!("../site/index.html")),
+        ] {
+            let tags: Vec<&str> =
+                text.match_indices("ghcr.io/ceearrbee/matrix-hallpass:").map(|(i, _)| &text[i..]).collect();
+            assert!(!tags.is_empty(), "{name} names no image");
+            for t in tags {
+                assert!(
+                    t.starts_with(&image)
+                        && !t[image.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-'),
+                    "{name}: {}",
+                    t.lines().next().unwrap_or("")
+                );
+            }
+        }
+        let site = include_str!("../site/index.html");
+        assert!(site.contains(&format!("matrix-hallpass {v} ·")), "site/index.html footer version");
+        let containerfile = include_str!("../deploy/Containerfile");
+        assert!(containerfile.contains(&format!("ARG VERSION={v}\n")), "deploy/Containerfile ARG VERSION");
+    }
+
     #[test]
     fn a_database_failure_exits_with_the_replay_or_the_config_code() {
         let failure = |permanent| anyhow::Error::new(engine::DbFailure { why: "x".into(), permanent });

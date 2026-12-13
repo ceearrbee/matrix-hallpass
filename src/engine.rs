@@ -96,8 +96,8 @@ const MAX_CODE_NOTICES_PER_WINDOW: usize = 2;
 /// Pass messages (`pass_template`) posted per room per batch window, each naming up to
 /// `CHALLENGE_CHUNK` users. The rest wait for the next window.
 const MAX_WELCOMES_PER_WINDOW: usize = 2;
-/// A pass message names fewer users when its text would pass this many bytes, so a
-/// template with many `{user}` stays under the 64 KiB event limit with its HTML.
+/// A pass message or named challenge notice names fewer users when its text would pass
+/// this many bytes, so it stays under the 64 KiB event limit with its HTML.
 const MAX_WELCOME_BYTES: usize = 16 * 1024;
 /// The code `preview` shows in place of a real one.
 const SAMPLE_CODE: &str = "K7Q2XM";
@@ -132,10 +132,6 @@ const PASSED_RETENTION_MS: i64 = 365 * DAY_MS;
 /// How long a "left before passing" record is kept after its deadline, so leaving
 /// and rejoining cannot restart the clock.
 const TOMBSTONE_MS: i64 = 6 * HOUR_MS;
-/// A history scan stops at the user's join event; this is only a backstop so a scan
-/// cannot page back forever if the join event is not found. Generous, because the
-/// server's clock may differ from ours.
-const HISTORY_SLACK_MS: i64 = DAY_MS;
 /// A rejoin re-posts the challenge at most this often.
 const RENOTIFY_MS: i64 = 10 * MIN_MS;
 /// Minimum gap between watchdog pings.
@@ -156,11 +152,8 @@ const MAX_BATCHES_PER_TURN: usize = 8;
 const MAX_SLEEP: Duration = Duration::from_secs(30);
 /// New database errors reach the log room at most this often.
 const DB_REPORT_EVERY: Duration = Duration::from_secs(600);
-const MAX_TRACKED_MEMBERS_PER_ROOM: usize = 10_000;
 /// Bytes of a homeserver error shown in a room.
 const MAX_ERROR_REPLY: usize = 200;
-/// A wall clock this far behind the saved `last_sync_at` went back; smaller steps are noise.
-const CLOCK_STEP_SLACK_MS: i64 = HOUR_MS;
 /// How far past now a stored time may lie (a deadline is at most `MAX_TIMEOUT` ahead).
 const MAX_STORED_AHEAD_MS: i64 = 366 * DAY_MS;
 
@@ -221,6 +214,12 @@ struct Entry {
     limited_since: i64,
     /// The removal in flight is a ban.
     banning: bool,
+    /// The gap count and join this entry was last in a room scan for (`start_room_scans`);
+    /// it is not put in another until a new gap or join.
+    room_scanned: Option<(u64, OwnedEventId)>,
+    /// The room's `gap_seq` when the Verify in flight was sent: a result for a later one
+    /// does not clear `needs_verify`.
+    verify_seq: u64,
 }
 
 /// A challenge notice to send: plain body, HTML body, the users it names, and whether it mentions them.
@@ -315,7 +314,8 @@ enum Outgoing {
     Remove { join: JoinRef, ban: bool, counts: bool, reason: String, cancel: Arc<AtomicBool> },
     Moderate { room: OwnedRoomId, user: OwnedUserId, ban: bool, reason: String, reply_room: OwnedRoomId },
     Notice { room: OwnedRoomId, body: String, html: Option<String> },
-    Verify { join: JoinRef, utd: Vec<OwnedEventId>, scan: bool, since: i64 },
+    Verify { join: JoinRef, utd: Vec<OwnedEventId>, scan: bool },
+    ScanRoom { room: OwnedRoomId, id: u64, users: Vec<(OwnedUserId, OwnedEventId)> },
     Challenge { room: OwnedRoomId, body: String, html: Option<String>, users: Vec<Notified>, mention: bool },
     Welcome { room: OwnedRoomId, body: String, html: String, users: Vec<OwnedUserId> },
     Redact { room: OwnedRoomId, ids: Vec<OwnedEventId>, reason: &'static str },
@@ -439,11 +439,45 @@ struct RoomState {
     upgraded: bool,
     /// When the bot's name here was last put back after a rename (`config::NICK_FIX_COOLDOWN`).
     nick_fixed_at: Option<Instant>,
-    /// The rename inside this cooldown was reported already.
+    /// A rename inside a cooldown was reported; cleared once a fix holds for a full cooldown,
+    /// so a client that keeps renaming the bot gets one warning.
     nick_warned: bool,
     /// A rename inside the cooldown waits to be put back when it ends (`fix_nicks`).
     nick_fix_due: bool,
+    /// The room scan in flight (`start_room_scans`).
+    scan: Option<RoomScan>,
+    /// Changes at each of this room's sync gaps (and fresh syncs): a room scan sent before
+    /// the latest one does not clear `needs_verify`. Per room, so a busy room cannot void
+    /// every scan. Drawn from `Engine::gap_counter`, so a new `RoomState` never reuses a value.
+    gap_seq: u64,
+    /// No room scan starts before this (`ROOM_SCAN_EVERY` after the last result).
+    scan_after: Option<Instant>,
 }
+
+/// A room history scan in flight: its id, `RoomState::gap_seq` when it was sent, and the
+/// users (with their join) it reads for.
+struct RoomScan {
+    id: u64,
+    seq: u64,
+    users: HashMap<OwnedUserId, OwnedEventId>,
+}
+
+/// Users one room scan reads for: the `/messages` sender filter goes in the URL.
+const ROOM_SCAN_USERS: usize = 50;
+/// User-ID bytes one room scan names, so its URL stays under the common 8 KiB line limit
+/// once the filter is percent-encoded.
+const ROOM_SCAN_ID_BYTES: usize = 2048;
+/// Least time between one room's scans: during a raid every sync is limited, and each gap
+/// would otherwise start a new scan as soon as the last one ends.
+const ROOM_SCAN_EVERY: Duration = Duration::from_secs(30);
+
+/// A room whose invites the bot refuses gets one log-room line per hour; the rest go to
+/// the service log only, so an invite flood does not bury other alerts.
+const INVITE_LOG_EVERY: Duration = Duration::from_secs(3600);
+/// Refused-invite log-room lines per `INVITE_LOG_EVERY`, all rooms together.
+const MAX_INVITE_LOGS: usize = 20;
+/// The same for invites from a bot admin, counted apart so strangers cannot use them up.
+const MAX_ADMIN_INVITE_LOGS: usize = 5;
 
 /// Rooms past this many keep state only for watched and admin rooms: the rest is cache.
 const MAX_ROOM_STATES: usize = 1024;
@@ -461,6 +495,9 @@ pub struct Engine {
     /// Entries (tombstones too) that refer to each challenge notice, so it is redacted
     /// when the last one resolves.
     challenge_refs: HashMap<OwnedEventId, usize>,
+    /// Rooms whose refused invite reached the log room, when (`INVITE_LOG_EVERY`) and whether
+    /// an admin sent it. Kept here: leaving the room forgets its `RoomState`.
+    invite_logs: HashMap<OwnedRoomId, (Instant, bool)>,
     buckets: HashMap<OwnedUserId, Bucket>,
     pub db_errors: u64,
     pub last_db_error: Option<String>,
@@ -470,9 +507,9 @@ pub struct Engine {
     /// The first failed write, SAVEPOINT or COMMIT. The batch is rolled back, nothing is
     /// sent or written after it, and `run` returns an error so the restart replays.
     fatal: Option<DbFailure>,
-    /// The stored `last_sync_at` at start and the monotonic time then: pruning never runs
-    /// with a wall clock that jumped ahead of this.
-    clock_anchor: (i64, Instant),
+    /// The stored `last_sync_at` at start: the first prune after it (with no saved
+    /// `prune_clock`) never runs with a wall clock more than a day ahead of this.
+    clock_anchor: i64,
     /// Event IDs of the last commands handled, oldest first.
     recent_commands: VecDeque<OwnedEventId>,
     /// Timed `enable`/`disable` reversals, saved in meta `toggles`.
@@ -490,6 +527,14 @@ pub struct Engine {
     /// it ends a long-poll there, so the sync that lets the deadline fire is prompt.
     next_deadline: Arc<AtomicI64>,
     next_maintenance: Instant,
+    /// Ids for room scans.
+    next_scan_id: u64,
+    /// Some entry may want a room scan: `start_room_scans` looks.
+    scan_check: bool,
+    /// Earliest `RoomState::scan_after` that held a room back: `start_room_scans` looks again then.
+    scan_due: Option<Instant>,
+    /// Source of `RoomState::gap_seq` values.
+    gap_counter: u64,
     /// When pruning last ran in this process, to bound how far its cutoffs advance.
     last_prune: Option<Instant>,
     checked_rooms: bool,
@@ -624,11 +669,12 @@ fn skip_corrupt<T: Default>(r: Result<T, crate::store::StoreError>, what: &str) 
     }
 }
 
-/// Stored times are Unix ms between the epoch and a year ahead. Anything else is corrupt,
-/// and the engine's time arithmetic must never see it.
-fn plausible_times(p: &Pending, now: i64) -> bool {
+/// Stored times are Unix ms between the epoch and a year ahead (a deadline: `far`, the longest
+/// timeout and a day of slack ahead). Anything else is corrupt, and the engine's time
+/// arithmetic must never see it.
+fn plausible_times(p: &Pending, now: i64, far: i64) -> bool {
     let ok = |t: i64| (0..=now.saturating_add(MAX_STORED_AHEAD_MS)).contains(&t);
-    ok(p.joined_at) && ok(p.deadline) && p.left_at.is_none_or(ok) && ok(p.extra.notified_at)
+    ok(p.joined_at) && (0..=far).contains(&p.deadline) && p.left_at.is_none_or(ok) && ok(p.extra.notified_at)
 }
 
 fn user_power(pl: &RoomPowerLevels, user: &UserId) -> UserPower {
@@ -677,13 +723,14 @@ impl Engine {
             schedule: BTreeSet::new(),
             rooms,
             challenge_refs: HashMap::new(),
+            invite_logs: HashMap::new(),
             buckets: HashMap::new(),
             db_errors: 0,
             last_db_error: None,
             in_batch: false,
             outbox: Vec::new(),
             fatal: None,
-            clock_anchor: (last_sync_at, Instant::now()),
+            clock_anchor: last_sync_at,
             recent_commands: VecDeque::new(),
             toggles: BTreeMap::new(),
             config_path: None,
@@ -692,6 +739,10 @@ impl Engine {
             synced_until: 0,
             next_deadline: Arc::new(AtomicI64::new(i64::MAX)),
             next_maintenance: Instant::now(),
+            next_scan_id: 0,
+            scan_check: true,
+            scan_due: None,
+            gap_counter: 0,
             last_prune: None,
             checked_rooms: false,
             catching_up: true,
@@ -735,7 +786,8 @@ impl Engine {
         let now = now_ms();
         let grace = ms(config::RESTART_GRACE);
         let (mut implausible, mut unwatched, mut rebased) = (0_usize, 0_usize, 0_usize);
-        let clock_went_back = now < self.last_sync_at.saturating_sub(CLOCK_STEP_SLACK_MS);
+        let clock_went_back = now < self.last_sync_at.saturating_sub(HOUR_MS);
+        let far = now.saturating_add(ms(config::MAX_TIMEOUT)).saturating_add(DAY_MS);
         for mut p in loaded {
             if !self.is_watched(&p.room) {
                 unwatched += 1;
@@ -744,16 +796,10 @@ impl Engine {
             if only.is_some_and(|rooms| !rooms.contains(&p.room)) {
                 continue;
             }
-            // A day of slack over the longest timeout covers a small clock step back.
-            if p.deadline > now.saturating_add(ms(config::MAX_TIMEOUT)).saturating_add(DAY_MS) {
-                if clock_went_back {
-                    // The deadline may be right and the clock wrong: keep the row as it is.
-                    // Known limit: it stays unloaded until a restart, even once the clock is right.
-                    implausible += 1;
-                    continue;
-                }
-                // Set while the clock was ahead, so it would never fire. The row's other
-                // times come from the same jump.
+            // Past `far` the deadline was set while the clock was ahead and would never fire; the
+            // row's other times come from the same jump. If the clock went back instead, the
+            // deadline may be right: the row is skipped and kept (unloaded until a restart).
+            if p.deadline > far && !clock_went_back {
                 p.deadline = now.saturating_add(grace);
                 p.joined_at = p.joined_at.min(now);
                 p.left_at = p.left_at.map(|t| t.min(now));
@@ -762,7 +808,7 @@ impl Engine {
                 self.store.upsert_pending(&p)?;
                 rebased += 1;
             }
-            if !plausible_times(&p, now) {
+            if !plausible_times(&p, now, far) {
                 // Kept on disk: the clock may have gone back and come right again later.
                 implausible += 1;
                 continue;
@@ -778,6 +824,7 @@ impl Engine {
             if (overdue || (only.is_some() && live)) && !p.needs_verify {
                 p.needs_verify = true;
                 dirty = true;
+                self.scan_check = true;
             }
             // A deadline that passed while we were down gets the restart grace, once.
             if overdue && !p.extra.grace_given {
@@ -855,11 +902,12 @@ impl Engine {
         if let Some(text) = self.store.meta(META_TOGGLES)? {
             match serde_json::from_str(&text) {
                 Ok(t) => {
-                    // Saved while the clock was ahead: no reversal waits past the longest time.
+                    // Saved while the clock was ahead: no reversal waits past the longest time. A
+                    // negative time (corrupt row) would overflow `at - now` and abort.
                     let latest = now_ms().saturating_add(ms(config::MAX_TOGGLE_FOR));
                     self.toggles = t;
                     for t in self.toggles.values_mut() {
-                        t.at = t.at.min(latest);
+                        t.at = t.at.clamp(0, latest);
                     }
                 }
                 Err(e) => {
@@ -890,7 +938,7 @@ impl Engine {
         for (room, t) in due {
             let action = if t.enabled { "enabled" } else { "disabled" };
             let result = if self.is_watched(&room) {
-                self.set_enabled(&room, t.enabled)
+                self.set_enabled(&room, t.enabled, true)
             } else {
                 self.store_enabled(&room, t.enabled)
             };
@@ -902,7 +950,7 @@ impl Engine {
                     self.toggles.insert(room, Toggle { at: now + 60_000, ..t });
                     continue;
                 }
-                // A stored setting that no longer validates: reported once, not retried.
+                // Any other failure: reported once, not retried.
                 Err(e) => {
                     let detail = format!("the timed change to {action} failed: {e}");
                     self.audit_record(Level::Warn, "setting error", Some(&room), None, &detail);
@@ -1077,7 +1125,8 @@ impl Engine {
         if self.label(room).is_none()
             && let Some(label) = self.actions.room_label(room)
         {
-            self.room_mut(room).label = Some(label);
+            // Anyone can name a room that invites the bot: one line, 80 bytes.
+            self.room_mut(room).label = Some(report::one_line(&label, 80));
         }
     }
 
@@ -1161,6 +1210,8 @@ impl Engine {
                 attempt: 0,
                 limited_since: 0,
                 banning: false,
+                room_scanned: None,
+                verify_seq: 0,
             },
         );
         if let Some(at) = left_at {
@@ -1359,7 +1410,7 @@ impl Engine {
         // `--dry-run` is not in the file, so a reload keeps it on.
         let Effective { cfg, shadowed, bot: bot_overrides, masked } =
             with_watched(&new_cfg, &self.store, self.cli_dry_run).map_err(|e| format!("database error: {e}"))?;
-        let confs = load_confs(&cfg, &self.store).map_err(|e| format!("database error: {e}"))?;
+        let mut confs = load_confs(&cfg, &self.store).map_err(|e| format!("database error: {e}"))?;
         // One transaction: dropping rooms is one commit, and a failed write undoes all of it.
         self.begin_tx();
         for room in &shadowed {
@@ -1378,7 +1429,30 @@ impl Engine {
         }
         let added: Vec<OwnedRoomId> = confs.keys().filter(|r| !self.is_watched(r)).cloned().collect();
         let was_dry = self.dry_rooms();
+        // An edit of `enabled` in the file is the operator's latest word: it ends a timed toggle.
+        let file_enabled = |c: &Config, room: &RoomId| {
+            c.rooms.iter().find(|r| r.id == room).and_then(|r| r.policy.enabled).or(c.defaults.enabled)
+        };
+        let edited: Vec<OwnedRoomId> =
+            self.toggles.keys().filter(|r| file_enabled(&self.cfg, r) != file_enabled(&cfg, r)).cloned().collect();
         self.cfg = Arc::new(cfg);
+        for room in &edited {
+            // The toggle's stored `enabled` goes too, so the file's value applies; `confs`
+            // was read before and holds the old layer.
+            let Ok(layer) = self.clear_stored_enabled(room) else { continue };
+            if self.cancel_toggle(room).is_ok() {
+                if let Some(conf) = confs.get_mut(room) {
+                    *conf = room_conf(&self.cfg, room, layer);
+                }
+                self.audit_record(
+                    Level::Info,
+                    "toggle cancelled",
+                    Some(room),
+                    None,
+                    "enabled changed in the config file",
+                );
+            }
+        }
         self.bot_overrides = bot_overrides;
         self.file_bot = new_cfg.bot.clone();
         for (room, conf) in confs {
@@ -1505,6 +1579,9 @@ impl Engine {
         for t in self.toggles.values() {
             wake = wake.min(Duration::from_millis(u64::try_from(t.at - now).unwrap_or(0)));
         }
+        if let Some(t) = self.scan_due {
+            wake = wake.min(t.saturating_duration_since(Instant::now()));
+        }
         wake.min(self.next_maintenance.saturating_duration_since(Instant::now()))
     }
 
@@ -1559,6 +1636,8 @@ impl Engine {
     }
 
     fn run_timers(&mut self, now: i64) {
+        // Room scans start first.
+        self.start_room_scans();
         let limit = now.min(self.synced_until);
         let mut due = Vec::new();
         while let Some((d, key)) = self.schedule.first().cloned() {
@@ -1670,64 +1749,49 @@ impl Engine {
         lines.join("\n")
     }
 
-    /// Delete records past their retention. Each group's cutoff is saved in `meta` and moves
-    /// forward by at most the time since the last run (a day at the first run after a start),
-    /// and never past now - retention. A wall clock that jumped ahead then prunes at real-time
-    /// speed, and a quiet bot still keeps to its retention. With no saved cutoff, `now` is
-    /// held to the restart anchor instead.
+    /// Delete records past their retention, measured on a prune clock saved in meta
+    /// `prune_clock`. It follows the wall clock but gains at most the monotonic time since the
+    /// last run (a day at the first run after a start), so a clock that jumped ahead prunes at
+    /// real-time speed. With none saved it is `now` held to `clock_anchor` + 1 day.
     fn prune_stored(&mut self, now: i64) {
-        let (anchor, at) = self.clock_anchor;
-        let held = now.min(anchor.saturating_add(ms(at.elapsed())).saturating_add(DAY_MS));
         let step = self.last_prune.map_or(DAY_MS, |t| ms(t.elapsed()));
         self.last_prune = Some(Instant::now());
-        let cutoff = |this: &mut Self, key: &str, retention: i64| {
-            this.prune_cutoff(key, (now - retention, held - retention), step)
-        };
-        if let Some(before) = cutoff(self, "prune_kicks_before", KICK_RETENTION_MS) {
-            let pruned = self.try_write(|s| s.prune_kicks(before)).unwrap_or(0);
-            if pruned > 0 {
-                tracing::info!(pruned, "pruned old kick records");
-            }
-        }
-        if let Some(before) = cutoff(self, "prune_stats_before", ms(config::STATS_RETENTION)) {
-            let pruned = self.try_write(|s| s.prune_stats(before)).unwrap_or(0);
-            if pruned > 0 {
-                tracing::info!(pruned, "pruned old stats records");
-            }
-            // Rows of rooms that are not watched wait for the room to come back, for a while.
-            let watched: HashSet<String> = self.watched_rooms().iter().map(ToString::to_string).collect();
-            let rows = self.try_write(|s| s.prune_unwatched_pending(before, |r| watched.contains(r)));
-            if rows.unwrap_or(0) > 0 {
-                tracing::info!(pruned = rows, "pruned old pending rows of rooms that are not watched");
-            }
-        }
-        if let Some(before) = cutoff(self, "prune_passed_before", PASSED_RETENTION_MS) {
-            let pruned = self.try_write(|s| s.prune_passed(before)).unwrap_or(0);
-            if pruned > 0 {
-                tracing::info!(pruned, "pruned old passed records");
-            }
-        }
-    }
-
-    /// The cutoff to prune with, saved under `key`. `target` is `(now - retention, the same
-    /// with now held to the anchor)`; the second is used when nothing is saved yet. `None`
-    /// when the saved value cannot be read or written.
-    fn prune_cutoff(&mut self, key: &str, target: (i64, i64), step: i64) -> Option<i64> {
-        let saved = match self.store.meta(key) {
-            Ok(v) => v.and_then(|s| s.parse::<i64>().ok()),
+        let saved = match self.store.meta("prune_clock") {
+            // Held at 0 or more: a corrupt negative value would overflow `clock - retention`.
+            Ok(v) => v.and_then(|s| s.parse::<i64>().ok()).map(|s| s.max(0)),
             Err(e) => {
                 self.record_db_err(&e);
                 self.check_tx(&e);
-                return None;
+                return;
             }
         };
-        let cutoff = match saved {
-            Some(s) => target.0.min(s.saturating_add(step)).max(s),
-            None => target.1,
+        let clock = match saved {
+            Some(s) => now.min(s.saturating_add(step)).max(s),
+            None => now.min(self.clock_anchor.saturating_add(DAY_MS)),
         };
-        let text = cutoff.to_string();
-        self.try_write(|s| s.set_meta(key, &text))?;
-        Some(cutoff)
+        let text = clock.to_string();
+        if self.try_write(|s| s.set_meta("prune_clock", &text)).is_none() {
+            return;
+        }
+        let pruned = self.try_write(|s| s.prune_kicks(clock - KICK_RETENTION_MS)).unwrap_or(0);
+        if pruned > 0 {
+            tracing::info!(pruned, "pruned old kick records");
+        }
+        let before = clock - ms(config::STATS_RETENTION);
+        let pruned = self.try_write(|s| s.prune_stats(before)).unwrap_or(0);
+        if pruned > 0 {
+            tracing::info!(pruned, "pruned old stats records");
+        }
+        // Rows of rooms that are not watched wait for the room to come back, for a while.
+        let watched: HashSet<String> = self.watched_rooms().iter().map(ToString::to_string).collect();
+        let rows = self.try_write(|s| s.prune_unwatched_pending(before, |r| watched.contains(r)));
+        if rows.unwrap_or(0) > 0 {
+            tracing::info!(pruned = rows, "pruned old pending rows of rooms that are not watched");
+        }
+        let pruned = self.try_write(|s| s.prune_passed(clock - PASSED_RETENTION_MS)).unwrap_or(0);
+        if pruned > 0 {
+            tracing::info!(pruned, "pruned old passed records");
+        }
     }
 
     /// Open the transaction that one batch, result or timer run writes in.
@@ -1750,6 +1814,11 @@ impl Engine {
         if initial && !self.entries.is_empty() {
             // A fresh sync with saved pending users (the SDK store was reset):
             // their messages since the last sync are not in this batch.
+            self.scan_check = true;
+            let rooms: HashSet<OwnedRoomId> = self.entries.keys().map(|k| k.0.clone()).collect();
+            for room in rooms {
+                self.bump_gap(&room);
+            }
             let keys: Vec<Key> = self.entries.keys().cloned().collect();
             for key in keys {
                 if let Some(e) = self.entries.get_mut(&key) {
@@ -1785,7 +1854,7 @@ impl Engine {
                 Ev::PowerLevels { room } => self.on_power_levels(&room).await,
                 Ev::JoinRules { room } => self.check_join_rule(&room),
                 Ev::Gap { room } => self.on_gap(&room),
-                Ev::Invited { room, inviter } => self.on_invite(room, inviter.as_deref()),
+                Ev::Invited { room, inviter, direct } => self.on_invite(room, inviter.as_deref(), direct),
                 Ev::BotLeft { room } => {
                     left_rooms.insert(room.clone());
                     self.on_bot_left(&room);
@@ -1843,7 +1912,8 @@ impl Engine {
                 self.actions.moderate(room, user, ban, reason, reply_room);
             }
             Outgoing::Notice { room, body, html } => self.actions.notice_html(room, body, html),
-            Outgoing::Verify { join, utd, scan, since } => self.actions.verify(join, utd, scan, since),
+            Outgoing::Verify { join, utd, scan } => self.actions.verify(join, utd, scan),
+            Outgoing::ScanRoom { room, id, users } => self.actions.scan_room(room, id, users),
             Outgoing::Challenge { room, body, html, users, mention } => {
                 self.actions.send_challenge(room, body, html, users, mention);
             }
@@ -1899,12 +1969,7 @@ impl Engine {
         };
         let Ok(members) = members else { return };
         let set = &mut self.room_mut(room).joined;
-        for m in members {
-            if set.len() >= MAX_TRACKED_MEMBERS_PER_ROOM {
-                break;
-            }
-            set.insert(m.user_id().to_owned());
-        }
+        set.extend(members.iter().map(|m| m.user_id().to_owned()));
     }
 
     /// After the first sync: join configured rooms and report missing powers.
@@ -2018,13 +2083,13 @@ impl Engine {
             }
             return;
         }
+        st.nick_warned = false;
         self.fix_nick(&ev.room, want);
     }
 
     fn fix_nick(&mut self, room: &RoomId, want: String) {
         let st = self.room_mut(room);
         st.nick_fixed_at = Some(Instant::now());
-        st.nick_warned = false;
         st.nick_fix_due = false;
         self.send(Outgoing::SetNick { room: room.to_owned(), nick: Some(want) });
     }
@@ -2066,15 +2131,11 @@ impl Engine {
         match ev.membership {
             Membership::Join => {
                 let already_joined = self.rooms.get(&ev.room).is_some_and(|r| r.joined.contains(&ev.user));
-                let is_pending = self.entries.contains_key(&(ev.room.clone(), ev.user.clone()));
                 let skip = ev.prev == Some(Membership::Join) || (ev.prev.is_none() && already_joined);
                 if !skip && !initial && !pre_existing && seen != Seen::Awaiting {
                     self.on_join(ev.clone()).await;
                 }
-                let members = &mut self.room_mut(&ev.room).joined;
-                if members.len() < MAX_TRACKED_MEMBERS_PER_ROOM || is_pending || members.contains(&ev.user) {
-                    members.insert(ev.user);
-                }
+                self.room_mut(&ev.room).joined.insert(ev.user);
             }
             Membership::Leave | Membership::Ban => {
                 if let Some(st) = self.rooms.get_mut(&ev.room) {
@@ -2091,8 +2152,15 @@ impl Engine {
                     banned || !matches!(ev.prev, Some(Membership::Ban | Membership::Invite | Membership::Knock));
                 let key = (ev.room.clone(), ev.user.clone());
                 self.on_leave(&key, by_bot, by_user, banned);
-                if removal && !by_bot && !by_user {
-                    self.redact_removed(&key);
+                // Same rule as the `kick`/`ban` commands: the remover needs the redact level.
+                // `redact_on_removal` first: `may_redact` may read power levels from the store.
+                if removal
+                    && !by_bot
+                    && !by_user
+                    && self.policy(&ev.room).redact_on_removal
+                    && self.may_redact(&ev.room, &ev.sender).await
+                {
+                    self.redact_removed(&key).await;
                 }
             }
             _ => {}
@@ -2156,6 +2224,7 @@ impl Engine {
         if !replay {
             e.p.join_event_id = ev.event_id.clone();
             e.p.needs_verify |= ev.from_gap;
+            self.scan_check |= ev.from_gap;
             // Work in flight belongs to the old join: its result is dropped by the join ID check.
             e.p.extra.removal = RemoveState::Idle;
             e.p.extra.removal_redacted = false;
@@ -2163,6 +2232,7 @@ impl Engine {
         let Some(left_at) = e.p.left_at.take() else {
             // Joined again without a leave we saw: a gap. Start the step again with a history check.
             e.p.needs_verify = true;
+            self.scan_check = true;
             if e.phase == Phase::Idle {
                 self.save(&key);
             } else {
@@ -2244,6 +2314,7 @@ impl Engine {
         } else {
             None
         };
+        self.scan_check |= ev.from_gap;
         let p = Pending {
             room: ev.room.clone(),
             user: ev.user.clone(),
@@ -2360,27 +2431,71 @@ impl Engine {
         if let Some(pl) = self.test.powers.get(user) {
             return Ok(UserPower::Finite(*pl));
         }
+        // Cache hit without a clone: this runs for every joiner.
         if let Some(pl) = self.rooms.get(room).and_then(|r| r.power_cache.as_ref()) {
             return Ok(user_power(pl, user));
         }
-        let Some(r) = self.actions.client().and_then(|c| c.get_room(room)) else { return Ok(UserPower::Unknown) };
+        Ok(self.room_levels(room).await?.map_or(UserPower::Unknown, |pl| user_power(&pl, user)))
+    }
+
+    /// The room's power levels from the SDK store, cached until they change; None when
+    /// the SDK does not know the room.
+    async fn room_levels(&mut self, room: &RoomId) -> Result<Option<RoomPowerLevels>, String> {
+        if let Some(pl) = self.rooms.get(room).and_then(|r| r.power_cache.as_ref()) {
+            return Ok(Some(pl.clone()));
+        }
+        let Some(r) = self.actions.client().and_then(|c| c.get_room(room)) else { return Ok(None) };
         match tokio::time::timeout(ENGINE_OP_TIMEOUT, r.power_levels()).await {
             Ok(Ok(pl)) => {
-                let res = Ok(user_power(&pl, user));
-                self.room_mut(room).power_cache = Some(pl);
-                res
+                self.room_mut(room).power_cache = Some(pl.clone());
+                Ok(Some(pl))
             }
             Ok(Err(e)) => Err(e.to_string()),
             Err(_) => Err("power_levels timed out".to_owned()),
         }
     }
 
-    async fn check_mod_power(&mut self, room: &RoomId, actor: &UserId, target: &UserId) -> Result<(), String> {
+    /// One of the room's levels (`kick`, `ban`, `redact`); the spec default 50 when the room is unknown.
+    async fn room_level(&mut self, room: &RoomId, pick: fn(&RoomPowerLevels) -> i64) -> Result<i64, String> {
+        #[cfg(test)]
+        if let Some(pl) = self.test.room_power_levels.get(room) {
+            return Ok(pick(pl));
+        }
+        Ok(self.room_levels(room).await?.map_or(50, |pl| pick(&pl)))
+    }
+
+    /// Whether a moderator may redact others' messages here: bot admins always, others at the
+    /// room's `redact` level. A failed lookup counts as no.
+    async fn may_redact(&mut self, room: &RoomId, actor: &UserId) -> bool {
+        if self.cfg.is_admin(actor) {
+            return true;
+        }
+        let Ok(level) = self.room_level(room, |pl| i64::from(pl.redact)).await else { return false };
+        self.power_of(room, actor).await.is_ok_and(|p| p.at_least(level))
+    }
+
+    /// A non-admin needs more power than the target and the room's own kick or ban level.
+    async fn check_mod_power(
+        &mut self,
+        room: &RoomId,
+        actor: &UserId,
+        target: &UserId,
+        ban: bool,
+    ) -> Result<(), String> {
         if !self.cfg.is_admin(actor) {
-            let actor_pl = self.power_of(room, actor).await.map_err(|e| format!("power level lookup failed: {e}"))?;
-            let target_pl = self.power_of(room, target).await.map_err(|e| format!("power level lookup failed: {e}"))?;
+            let lookup = |e: String| format!("power level lookup failed: {e}");
+            let actor_pl = self.power_of(room, actor).await.map_err(lookup)?;
+            let target_pl = self.power_of(room, target).await.map_err(lookup)?;
             if pl_lte(actor_pl, target_pl) {
                 return Err("insufficient power level to moderate this user".to_owned());
+            }
+            let needed = self
+                .room_level(room, if ban { |pl| i64::from(pl.ban) } else { |pl| i64::from(pl.kick) })
+                .await
+                .map_err(lookup)?;
+            if !actor_pl.at_least(needed) {
+                let verb = if ban { "ban" } else { "kick" };
+                return Err(format!("insufficient power level: this room needs {needed} to {verb}"));
             }
         }
         Ok(())
@@ -2408,8 +2523,12 @@ impl Engine {
     }
 
     /// `redact_on_removal`: someone else kicked or banned a tracked user, so the messages the
-    /// bot saw from them go. Once per join; a rejoin clears `removal_redacted`.
-    fn redact_removed(&mut self, key: &Key) {
+    /// bot saw from them go. Once per join; a rejoin clears `removal_redacted`. The bot's
+    /// powers are read first: a removal in the first batch comes before `check_rooms`.
+    async fn redact_removed(&mut self, key: &Key) {
+        if self.policy(&key.0).redact_on_removal && self.rooms.get(&key.0).is_none_or(|r| r.powers.is_none()) {
+            self.on_power_levels(&key.0).await;
+        }
         let Some(mut x) = self.entries.get(key).map(|e| e.p.extra.clone()) else { return };
         if self.redact_seen(key, &mut x)
             && let Some(e) = self.entries.get_mut(key)
@@ -2428,15 +2547,20 @@ impl Engine {
         }
         x.removal_redacted = true;
         let mut ids: Vec<OwnedEventId> = std::mem::take(&mut x.replies);
-        for id in x.seen.iter().chain(x.utd.iter()) {
+        for id in x.seen.iter().chain(x.utd.iter()).chain(x.sent.iter()) {
             if !ids.contains(id) {
                 ids.push(id.clone());
             }
         }
+        // Sent: a rejoin and a second removal must not redact the same events again.
+        x.seen.clear();
+        x.utd.clear();
+        x.sent.clear();
         let n = ids.len();
         if n > 0 {
             self.send(Outgoing::Redact { room: key.0.clone(), ids, reason: "removed by a moderator" });
-            let detail = format!("{n} message(s) after removal by a moderator");
+            // Queued only: a full queue or a 403 can still drop them (logged by `actions`).
+            let detail = format!("{n} message(s) sent for redaction after removal by a moderator");
             self.audit_record(Level::Info, "redacted", Some(&key.0), Some(&key.1), &detail);
         }
         true
@@ -2473,8 +2597,20 @@ impl Engine {
         }
     }
 
+    /// A new `gap_seq` for `room`: room scans sent before now no longer clear `needs_verify`.
+    fn bump_gap(&mut self, room: &RoomId) {
+        self.gap_counter += 1;
+        let n = self.gap_counter;
+        if let Some(st) = self.rooms.get_mut(room) {
+            st.gap_seq = n;
+        }
+    }
+
     fn on_gap(&mut self, room: &RoomId) {
         self.refresh_room_label(room);
+        self.bump_gap(room);
+        let live = self.entries_in(room).any(|(_, e)| e.p.left_at.is_none());
+        self.scan_check |= live;
         let keys: Vec<Key> = self
             .entries_in(room)
             .filter(|(_, e)| e.p.left_at.is_none() && !e.p.needs_verify)
@@ -2585,9 +2721,11 @@ impl Engine {
         }
     }
 
-    fn on_invite(&mut self, room: OwnedRoomId, inviter: Option<&UserId>) {
+    fn on_invite(&mut self, room: OwnedRoomId, inviter: Option<&UserId>, direct: bool) {
         self.refresh_room_label(&room);
-        let known = self.is_watched(&room) || self.cfg.bot.is_admin_room(&room);
+        // A direct chat from an admin is accepted where DM commands work (as in `on_message`).
+        let dm_ok = direct && (!self.cfg.bot.admin_room_only || !self.cfg.bot.has_control_room());
+        let known = self.is_watched(&room) || self.cfg.bot.is_admin_room(&room) || dm_ok;
         let by_admin = inviter.is_some_and(|u| self.cfg.is_admin(u));
         let accept = known && by_admin;
         if accept {
@@ -2601,6 +2739,16 @@ impl Engine {
         } else {
             "refused: room is not configured"
         };
+        if !accept {
+            self.invite_logs.retain(|_, (at, _)| at.elapsed() < INVITE_LOG_EVERY);
+            let cap = if by_admin { MAX_ADMIN_INVITE_LOGS } else { MAX_INVITE_LOGS };
+            let used = self.invite_logs.values().filter(|(_, admin)| *admin == by_admin).count();
+            if self.invite_logs.contains_key(&room) || used >= cap {
+                tracing::info!(room = %room, inviter = ?inviter, detail, "invite");
+                return;
+            }
+            self.invite_logs.insert(room.clone(), (Instant::now(), by_admin));
+        }
         self.audit_record(Level::Info, "invite", Some(&room), inviter, detail);
     }
 
@@ -2775,6 +2923,7 @@ impl Engine {
         } else if e.p.extra.seen.contains(&m.event_id) {
             return;
         }
+        let sent = policy.redact_on_removal && e.p.extra.add_sent(m.event_id.clone());
         let captcha = matches!(e.p.mode, Mode::Phrase | Mode::Code);
         let mut outcome = policy::on_message(&mut e.p, &policy, m);
         if matches!(outcome, Outcome::Attempt { .. } | Outcome::Ignored)
@@ -2801,6 +2950,8 @@ impl Engine {
             Outcome::Ignored => {
                 if m.utd {
                     e.p.extra.add_utd(m.event_id.clone());
+                }
+                if m.utd || sent {
                     self.save(key);
                 }
             }
@@ -2904,13 +3055,14 @@ impl Engine {
             self.save(key);
             self.write(|s| s.record_stat(now, &key.0, kind));
         }
+        let seq = self.rooms.get(&key.0).map_or(0, |st| st.gap_seq);
         let Some(e) = self.entries.get_mut(key) else { return };
         if e.p.needs_verify || !e.p.extra.utd.is_empty() {
             e.phase = Phase::Verifying;
-            let since = e.p.joined_at - HISTORY_SLACK_MS;
+            e.verify_seq = seq;
             let join = e.next_ref();
             let (utd, scan) = (e.p.extra.utd.clone(), e.p.needs_verify);
-            self.send(Outgoing::Verify { join, utd, scan, since });
+            self.send(Outgoing::Verify { join, utd, scan });
             return;
         }
         self.start_remove(key, now);
@@ -2922,8 +3074,10 @@ impl Engine {
         // A failed read must not count as no kicks: that would skip a due ban.
         let Some(prior) = self.try_write(|s| s.kicks_since(&key.0, &key.1, since)) else { return };
         let Some(e) = self.entries.get_mut(key) else { return };
-        // A moderator's ban applies to overflow joiners too; only escalation skips them.
-        let escalate = !e.p.extra.overflow && policy::should_ban(prior, policy.ban_after);
+        // A moderator's ban applies to overflow joiners too; only escalation skips them. A
+        // moderator's `kick` stays a kick: they may lack the room's ban level.
+        let by_mod = e.p.extra.fail_reason.as_deref().is_some_and(|r| r.starts_with("kicked by "));
+        let escalate = !e.p.extra.overflow && !by_mod && policy::should_ban(prior, policy.ban_after);
         let ban = !e.p.extra.cannot_ban && (e.p.extra.force_ban || escalate);
         if self.cfg.dry(&policy) {
             let action = if ban { "would ban" } else { "would kick" };
@@ -2951,6 +3105,7 @@ impl Engine {
         let reason = match (ban, policy.overflow_reason) {
             (true, _) => policy.ban_reason,
             (false, Some(r)) if !counts => r,
+            (false, None) if !counts => config::OVERFLOW_REASON.to_owned(),
             (false, _) => policy.kick_reason,
         };
         self.send(Outgoing::Remove { join, ban, counts, reason, cancel });
@@ -3089,6 +3244,9 @@ impl Engine {
             ActionResult::Verified { join, events, scan_complete, scan_exhausted } => {
                 self.on_verified(&join, &events, scan_complete, scan_exhausted, now);
             }
+            ActionResult::RoomScanned { room, id, events, reached } => {
+                self.on_room_scanned(&room, id, &events, &reached);
+            }
             ActionResult::Cancelled => {}
             ActionResult::Removed { join, banned, counts } => self.on_removed(&join, banned, counts, now),
             ActionResult::NotMember { join } => self.on_not_member(&join, now),
@@ -3102,6 +3260,104 @@ impl Engine {
         }
     }
 
+    /// Send one history scan per room for up to `ROOM_SCAN_USERS` live, idle entries that
+    /// need one (after a sync gap or a restart), earliest deadline first. One scan per room
+    /// is in flight; its result starts the next. An entry left with `needs_verify` gets its
+    /// own scan at its deadline (`fire`).
+    fn start_room_scans(&mut self) {
+        let now = Instant::now();
+        let due = self.scan_due.is_some_and(|t| t <= now);
+        if !(self.scan_check || due) || self.fatal.is_some() {
+            return;
+        }
+        // Rooms that may start a scan now; the others are looked at again at `scan_due`.
+        let mut next: Option<Instant> = None;
+        let ready: HashMap<OwnedRoomId, u64> = self
+            .rooms
+            .iter()
+            .filter(|(_, st)| st.scan.is_none())
+            .filter(|(_, st)| match st.scan_after {
+                Some(t) if t > now => {
+                    next = Some(next.map_or(t, |n| n.min(t)));
+                    false
+                }
+                _ => true,
+            })
+            .map(|(r, st)| (r.clone(), st.gap_seq))
+            .collect();
+        // A scan in flight sets `scan_check` again when it returns.
+        self.scan_check = false;
+        self.scan_due = next;
+        if ready.is_empty() {
+            return;
+        }
+        let mut want: HashMap<OwnedRoomId, Vec<(i64, Key)>> = HashMap::new();
+        for (key, e) in &self.entries {
+            let Some(&seq) = ready.get(&key.0) else { continue };
+            let scanned = e.room_scanned.as_ref().is_some_and(|(s, j)| *s == seq && *j == e.p.join_event_id);
+            if e.p.needs_verify && e.p.left_at.is_none() && e.phase == Phase::Idle && !scanned {
+                want.entry(key.0.clone()).or_default().push((e.p.deadline, key.clone()));
+            }
+        }
+        for (room, mut keys) in want {
+            let seq = ready[&room];
+            keys.sort();
+            let mut users = HashMap::new();
+            let mut send = Vec::new();
+            let mut id_bytes = 0;
+            for (_, key) in keys.into_iter().take(ROOM_SCAN_USERS) {
+                // Senders go in the URL: long (attacker-chosen) IDs must not pass proxy limits.
+                id_bytes += key.1.as_str().len();
+                if !send.is_empty() && id_bytes > ROOM_SCAN_ID_BYTES {
+                    break;
+                }
+                let Some(e) = self.entries.get_mut(&key) else { continue };
+                e.room_scanned = Some((seq, e.p.join_event_id.clone()));
+                users.insert(key.1.clone(), e.p.join_event_id.clone());
+                send.push((key.1, e.p.join_event_id.clone()));
+            }
+            self.next_scan_id += 1;
+            let id = self.next_scan_id;
+            self.room_mut(&room).scan = Some(RoomScan { id, seq, users });
+            self.send(Outgoing::ScanRoom { room, id, users: send });
+        }
+    }
+
+    /// A room scan came back. Every message it found counts, gap or not (`Extra::seen`
+    /// stops a repeat). A reached user's `needs_verify` clears unless a gap came since the
+    /// scan was sent. A user not reached (an error, a timeout or the page limit) keeps
+    /// `room_scanned` set and falls back to the per-user Verify at the deadline.
+    fn on_room_scanned(&mut self, room: &RoomId, id: u64, events: &[MessageEv], reached: &[OwnedUserId]) {
+        let Some(st) = self.rooms.get_mut(room) else { return };
+        if st.scan.as_ref().is_none_or(|s| s.id != id) {
+            return;
+        }
+        let Some(scan) = st.scan.take() else { return };
+        let gap_moved = st.gap_seq != scan.seq;
+        let current = |e: &Engine, user: &OwnedUserId| {
+            let key = (room.to_owned(), user.clone());
+            scan.users.get(user).is_some_and(|j| e.entries.get(&key).is_some_and(|en| en.p.join_event_id == *j))
+        };
+        for m in events {
+            if current(self, &m.sender) {
+                self.apply_message(&(room.to_owned(), m.sender.clone()), m, Source::History);
+            }
+        }
+        for user in reached.iter().filter(|_| !gap_moved) {
+            let key = (room.to_owned(), user.clone());
+            if !current(self, user) {
+                continue;
+            }
+            let Some(e) = self.entries.get_mut(&key) else { continue };
+            if e.p.needs_verify {
+                e.p.needs_verify = false;
+                self.save(&key);
+            }
+        }
+        self.room_mut(room).scan_after = Some(Instant::now() + ROOM_SCAN_EVERY);
+        self.scan_check = true;
+    }
+
     /// The history scan for a pending user came back: apply what it found, then remove,
     /// retry or wait for room keys.
     fn on_verified(
@@ -3113,6 +3369,9 @@ impl Engine {
         now: i64,
     ) {
         let Some(key) = self.matches(join, Phase::Verifying) else { return };
+        // A gap since the Verify was sent: its scan may have missed events, so `needs_verify` stays.
+        let gap_moved =
+            self.entries.get(&key).is_some_and(|e| self.rooms.get(&key.0).is_none_or(|st| st.gap_seq != e.verify_seq));
         let utd: HashSet<OwnedEventId> =
             self.entries.get(&key).map(|e| e.p.extra.utd.iter().cloned().collect()).unwrap_or_default();
         let decrypted: HashSet<&OwnedEventId> = events.iter().filter(|m| !m.utd).map(|m| &m.event_id).collect();
@@ -3140,8 +3399,11 @@ impl Engine {
             self.reschedule(&key, now);
             return;
         }
-        if !scan_complete && !scan_exhausted && e.scan_failures < MAX_SCAN_RETRIES {
-            // Could not read history: try again rather than kick blind.
+        // A gap retries once only: in a raid every sync is limited, and more would spend the
+        // budget that a real read error needs.
+        let gap_retry = gap_moved && scan_complete && e.scan_failures == 0;
+        if (!scan_complete || gap_retry) && !scan_exhausted && e.scan_failures < MAX_SCAN_RETRIES {
+            // Could not read history, or a gap may hold the answer: try again rather than kick blind.
             e.scan_failures += 1;
             let at = now + policy::backoff_ms(e.scan_failures - 1);
             self.reschedule(&key, at);
@@ -3157,7 +3419,9 @@ impl Engine {
             self.finish(&key, Resolution::Dropped("history unreadable"));
             return;
         }
-        e.p.needs_verify = false;
+        if !gap_moved {
+            e.p.needs_verify = false;
+        }
         if !still_utd.is_empty() && e.utd_failures < MAX_UTD_RETRIES {
             // The answer may be in a message we cannot read yet (the room
             // key arrives late, or the sender's client withheld it).
@@ -3509,27 +3773,17 @@ impl Engine {
         }
         named.extend(live.iter().copied().filter(|e| e.p.mode == Mode::Code));
         // Codes are per user, so those notices must name them; bound how many go out.
-        let mut later = Vec::new();
-        let mut code_notices = 0;
-        for chunk in named.chunks(CHALLENGE_CHUNK) {
-            if chunk.iter().any(|e| e.p.mode == Mode::Code) {
-                if code_notices >= MAX_CODE_NOTICES_PER_WINDOW {
-                    later.extend(chunk.iter().map(|e| e.p.user.clone()));
-                    continue;
-                }
-                code_notices += 1;
-            }
-            let mut lines = Vec::with_capacity(chunk.len());
-            let mut html_lines = Vec::with_capacity(chunk.len());
-            for e in chunk {
+        let rendered: Vec<(&Entry, String, String)> = named
+            .iter()
+            .map(|e| {
                 let left_ms = e.time_left_ms(now, batch_window_ms);
                 let left = Duration::from_secs(left_ms.div_ceil(1000)).max(Duration::from_secs(1));
                 let left_str = Human(left).to_string();
                 let template = policy.notice_template.as_deref().unwrap_or_else(|| default_template(e.p.mode));
                 let phrase = e.p.extra.phrase.as_deref().or(policy.phrase.as_deref()).unwrap_or("");
                 let code = e.p.code.as_deref().unwrap_or("(unavailable)");
-                lines.push(text::render(template, e.p.user.as_str(), code, &left_str, phrase, e.p.required));
-                html_lines.push(render_challenge_html(
+                let plain = text::render(template, e.p.user.as_str(), code, &left_str, phrase, e.p.required);
+                let html = render_challenge_html(
                     policy.notice_template.as_deref(),
                     e.p.mode,
                     e.p.user.as_str(),
@@ -3537,12 +3791,27 @@ impl Engine {
                     &left_str,
                     phrase,
                     e.p.required,
-                ));
+                );
+                (*e, plain, html)
+            })
+            .collect();
+        let mut later = Vec::new();
+        let mut code_notices = 0;
+        let mut rest = rendered.as_slice();
+        while !rest.is_empty() {
+            let (chunk, tail) = rest.split_at(notice_chunk_len(rest));
+            rest = tail;
+            if chunk.iter().any(|(e, ..)| e.p.mode == Mode::Code) {
+                if code_notices >= MAX_CODE_NOTICES_PER_WINDOW {
+                    later.extend(chunk.iter().map(|(e, ..)| e.p.user.clone()));
+                    continue;
+                }
+                code_notices += 1;
             }
             sends.push((
-                lines.join("\n"),
-                Some(html_lines.join("<br>\n")),
-                chunk.iter().map(|e| notified(e)).collect(),
+                chunk.iter().map(|(_, l, _)| l.as_str()).collect::<Vec<_>>().join("\n"),
+                Some(chunk.iter().map(|(.., h)| h.as_str()).collect::<Vec<_>>().join("<br>\n")),
+                chunk.iter().map(|(e, ..)| notified(e)).collect(),
                 true,
             ));
         }
@@ -3659,6 +3928,21 @@ fn welcome_chunk_len(template: &str, users: &[OwnedUserId]) -> usize {
         n += 1;
     }
     n.max(1).min(users.len())
+}
+
+/// How many of `rendered` (entry, plain line, HTML line) the next named notice holds: up to
+/// `CHALLENGE_CHUNK`, fewer when plain plus HTML would pass `MAX_WELCOME_BYTES`, never none.
+fn notice_chunk_len<T>(rendered: &[(T, String, String)]) -> usize {
+    let mut bytes = 0usize;
+    let mut n = 0;
+    for (_, plain, html) in rendered.iter().take(CHALLENGE_CHUNK) {
+        bytes = bytes.saturating_add(plain.len() + html.len() + 5);
+        if n > 0 && bytes > MAX_WELCOME_BYTES {
+            break;
+        }
+        n += 1;
+    }
+    n.max(1).min(rendered.len())
 }
 
 /// A pass message naming `users`: `{user}` becomes their IDs, comma-separated.

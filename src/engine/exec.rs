@@ -195,22 +195,27 @@ impl Engine {
         if self.cfg.is_admin(&key.1) {
             return Err("cannot moderate a bot admin".to_owned());
         }
-        self.check_mod_power(&key.0, actor, &key.1).await?;
-        let dry = self.cfg.dry(&self.policy(&key.0));
+        self.check_mod_power(&key.0, actor, &key.1, ban).await?;
+        let policy = self.policy(&key.0);
+        let dry = self.cfg.dry(&policy);
+        // Without the room's redact level the moderator cannot have the messages redacted through the bot.
+        let withhold = policy.redact_on_removal && !self.may_redact(&key.0, actor).await;
         let prefix = if dry { "(dry-run) " } else { "" };
+        let note = if withhold { " (their messages stay: you lack the room's redact level)" } else { "" };
         let (verb, past) = if ban { ("banning", "banned") } else { ("removing", "kicked") };
         let reason = format!("{past} by {actor}");
         if let Some(e) = self.entries.get_mut(&key).filter(|e| e.p.left_at.is_none()) {
             if e.phase == Phase::Removing && (!ban || e.p.extra.force_ban) {
                 return Err(format!("removal of {} is already in progress", key.1));
             }
+            e.p.extra.removal_redacted |= withhold;
             if e.phase == Phase::Removing {
                 // A kick is in flight: its result issues the ban (or a not-member result does).
                 e.p.extra.force_ban = true;
                 e.p.extra.fail_reason = Some(reason);
                 self.save(&key);
                 self.audit_record(Level::Info, "ban requested", Some(&key.0), Some(&key.1), &format!("by {actor}"));
-                return Ok(Reply::plain(format!("{prefix}{verb} {}", key.1)));
+                return Ok(Reply::plain(format!("{prefix}{verb} {}{note}", key.1)));
             }
             if ban {
                 e.p.extra.force_ban = true;
@@ -226,7 +231,7 @@ impl Engine {
                 &format!("by {actor}"),
             );
             self.reschedule(&key, now_ms());
-            Ok(Reply::plain(format!("{prefix}{verb} {}", key.1)))
+            Ok(Reply::plain(format!("{prefix}{verb} {}{note}", key.1)))
         } else {
             let action = match (dry, ban) {
                 (true, true) => "would ban",
@@ -243,8 +248,12 @@ impl Engine {
                     reason,
                     reply_room: from.to_owned(),
                 });
+                // A ban of a user who left redacts like a client's ban does.
+                if ban && !withhold {
+                    self.redact_removed(&key).await;
+                }
             }
-            Ok(Reply::plain(format!("{prefix}{verb} {}", key.1)))
+            Ok(Reply::plain(format!("{prefix}{verb} {}{note}", key.1)))
         }
     }
 
@@ -549,7 +558,9 @@ impl Engine {
             &format!("{pending} pending let go"),
         );
         Ok(Reply::plain(format!(
-            "stopped watching {shown}; {pending} pending user(s) were let in unchecked. The bot is still in the room."
+            "stopped watching {shown}; {pending} pending user(s) go unchecked while it is unwatched, and a watch \
+             within {} days checks them again. The bot is still in the room.",
+            config::STATS_RETENTION.as_secs() / 86_400
         )))
     }
 
@@ -755,8 +766,8 @@ impl Engine {
             "overflow_reason" => match p.overflow_reason.as_deref() {
                 Some(r) => plain_html(r),
                 None => {
-                    notes.push("not set, so kickmsg is used".to_owned());
-                    plain_html(&p.kick_reason)
+                    notes.push("not set, so the built-in text is used".to_owned());
+                    plain_html(crate::config::OVERFLOW_REASON)
                 }
             },
             "ban_reason" => {
@@ -812,14 +823,15 @@ impl Engine {
         Ok(Reply::plain(format!("{key} reset to the config file value")))
     }
 
-    /// Turn checks in a room on or off now. Turning off works whatever else is stored.
-    pub(super) fn set_enabled(&mut self, room: &RoomId, on: bool) -> Result<(), String> {
+    /// Turn checks in a room on or off now. Turning off works whatever else is stored; so
+    /// does a timed `reversal`, so an invalid stored layer cannot keep the room off.
+    pub(super) fn set_enabled(&mut self, room: &RoomId, on: bool, reversal: bool) -> Result<(), String> {
         let mut layer = self.stored_layer(room)?;
-        layer.enabled = Some(on);
-        if !on && self.cfg.policy_for(room, Some(&layer)).validate().is_err() {
+        layer.enabled = self.enabled_override(room, on, reversal);
+        if (!on || reversal) && self.cfg.policy_for(room, Some(&layer)).validate().is_err() {
             // Save every key, apply only this one.
             self.try_write(|s| s.set_overrides(room, &layer)).ok_or(SAVE_FAILED)?;
-            let only = PolicyLayer { enabled: Some(false), ..PolicyLayer::default() };
+            let only = PolicyLayer { enabled: layer.enabled, ..PolicyLayer::default() };
             let policy = self.cfg.policy_for(room, Some(&only));
             self.set_conf(room, RoomConf { policy, overrides: Some(only) });
             Ok(())
@@ -831,17 +843,30 @@ impl Engine {
     /// Store `enabled` for a room that is not watched now, for when it returns.
     pub(super) fn store_enabled(&mut self, room: &RoomId, on: bool) -> Result<(), String> {
         let mut layer = self.stored_layer(room)?;
-        layer.enabled = Some(on);
+        layer.enabled = self.enabled_override(room, on, true);
         self.try_write(|s| s.set_overrides(room, &layer)).ok_or(SAVE_FAILED)?;
         Ok(())
+    }
+
+    /// The stored `enabled` for turning a room `on`: a timed reversal back to the file's value
+    /// stores none, so a later edit of the file applies.
+    fn enabled_override(&self, room: &RoomId, on: bool, reversal: bool) -> Option<bool> {
+        (!reversal || self.cfg.policy_for(room, None).enabled != on).then_some(on)
     }
 
     /// `enable`/`disable`, with `for_` the time until the reverse. Without one, a timed
     /// reversal still waiting is cancelled.
     fn cmd_enable(&mut self, actor: &UserId, room: &RoomId, on: bool, for_: Option<Duration>) -> Result<Reply, String> {
-        self.set_enabled(room, on)?;
         let word = if on { "enabled" } else { "disabled" };
         let back = if on { "disabled" } else { "enabled" };
+        // A timer restores the state before the command: one that changes nothing sets none and
+        // leaves a running timer as it is.
+        if for_.is_some() && self.policy(room).enabled == on {
+            let shown = self.room_display(room);
+            let timer = if self.toggles.contains_key(room) { "the running timer stays" } else { "no timer set" };
+            return Ok(Reply::plain(format!("checks are already {word} in {shown}; {timer}")));
+        }
+        self.set_enabled(room, on, false)?;
         let had = self.toggles.remove(room).is_some();
         if let Some(d) = for_ {
             let at = now_ms().saturating_add(ms(d));
@@ -857,6 +882,21 @@ impl Engine {
             Some(d) => format!("checks {word} in {shown} for {}; {back} again after that", Human(d)),
             None => format!("checks {word} in {shown}"),
         }))
+    }
+
+    /// Delete the stored `enabled` of `room` (other stored keys stay, valid or not), so the
+    /// file's value applies again. Returns the layer left.
+    pub(super) fn clear_stored_enabled(&mut self, room: &RoomId) -> Result<Option<PolicyLayer>, String> {
+        let mut layer = self.stored_layer(room)?;
+        if layer.enabled.take().is_none() {
+            return Ok((layer != PolicyLayer::default()).then_some(layer));
+        }
+        if layer == PolicyLayer::default() {
+            self.try_write(|s| s.remove_overrides(room)).ok_or(SAVE_FAILED)?;
+            return Ok(None);
+        }
+        self.try_write(|s| s.set_overrides(room, &layer)).ok_or(SAVE_FAILED)?;
+        Ok(Some(layer))
     }
 
     /// Drop a timed `enable`/`disable` of `room`: a setting change replaces it.
@@ -1100,7 +1140,7 @@ impl Engine {
             }
             v.join(", ")
         });
-        let members = self.actions.joined_count(&room.to_owned()).map_or("?".into(), |n| n.to_string());
+        let members = self.actions.room_facts(room).members.map_or("?".into(), |n| n.to_string());
         let errors = self.db_errors;
         let nick = policy.nick.as_deref().map_or(String::new(), |n| format!(", nick {n}"));
         format!(

@@ -27,7 +27,7 @@ The default time limit is 10 minutes. Admins, moderators, allow-listed users and
 With Podman:
 #+begin_src sh
 podman run -it --rm -v matrix-hallpass-data:/data:Z \
-  ghcr.io/ceearrbee/matrix-hallpass:0.1.0 setup
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc1 setup
 # then install deploy/matrix-hallpass.container as a Quadlet unit
 #+end_src
 

@@ -108,12 +108,13 @@ impl<T> Change<T> {
     }
 }
 
-/// `matrix-hallpass <version> (<revision>, <target>, <rustc>)`, from `build.rs`.
+/// `matrix-hallpass <version> (<revision>, built <time>, <target>, <rustc>)`, from `build.rs`.
 pub fn version_line() -> String {
     format!(
-        "matrix-hallpass {} ({}, {}, {})",
+        "matrix-hallpass {} ({}, built {}, {}, {})",
         env!("CARGO_PKG_VERSION"),
         env!("HALLPASS_BUILD_REVISION"),
+        env!("HALLPASS_BUILD_TIME"),
         env!("HALLPASS_BUILD_TARGET"),
         env!("HALLPASS_BUILD_RUSTC"),
     )
@@ -888,8 +889,10 @@ mod tests {
         let v = version_line();
         let rest = v.strip_prefix(concat!("matrix-hallpass ", env!("CARGO_PKG_VERSION"), " (")).unwrap();
         let parts: Vec<&str> = rest.trim_end_matches(')').split(", ").collect();
-        assert_eq!(parts.len(), 3, "{v}");
-        assert!(parts.iter().all(|p| !p.is_empty()) && parts[2].starts_with("rustc "), "{v}");
+        assert_eq!(parts.len(), 4, "{v}");
+        assert!(parts.iter().all(|p| !p.is_empty()) && parts[3].starts_with("rustc "), "{v}");
+        let time = parts[1].strip_prefix("built ").unwrap();
+        assert!(time.len() == 20 && time.ends_with(" UTC") && time.as_bytes()[4] == b'-', "{v}");
         assert!(help(".hallpass", &[]).contains(&format!("({}; AGPL", env!("HALLPASS_BUILD_REVISION"))));
     }
 

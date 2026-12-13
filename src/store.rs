@@ -14,6 +14,7 @@ use crate::config::{Mode, PolicyLayer};
 pub const MAX_SEEN: usize = 128;
 pub const MAX_UTD: usize = 8;
 pub const MAX_REPLIES: usize = 32;
+pub const MAX_SENT: usize = 128;
 
 /// The schema a new database starts with.
 const BASELINE_VERSION: i64 = 3;
@@ -29,9 +30,13 @@ const MIGRATIONS: &[&str] = &[
     // 5 -> 6: no table change. Stored overrides may hold `nick`, which older builds cannot
     // read and would ignore with every other setting of the room; they refuse version 6.
     "",
+    // 6 -> 7: `stats` and the daily summary read one room's rows since a time; this index
+    // covers that query (and the one without a time).
+    "DROP INDEX stats_by_room;
+     CREATE INDEX stats_by_room_time ON stats_events(room_id, ts, kind);",
 ];
 /// The newest schema this build reads.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// A joiner who has not yet passed.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +70,10 @@ pub struct Extra {
     pub utd: Vec<OwnedEventId>,
     /// The user's captcha messages, redacted on resolution if configured.
     pub replies: Vec<OwnedEventId>,
+    /// Every message while pending, for `redact_on_removal`: `seen` skips ones that changed
+    /// no counter, such as answers after `max_attempts`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<OwnedEventId>,
     /// The user left and the deadline passed: a rejoin gets only the short grace.
     pub expired: bool,
     /// Removed for raid overflow, not for failing: never counts toward a ban.
@@ -161,6 +170,14 @@ impl Extra {
             push_bounded(&mut self.replies, id, MAX_REPLIES);
         }
     }
+    /// Whether `id` was new to `sent`.
+    pub fn add_sent(&mut self, id: OwnedEventId) -> bool {
+        if self.sent.contains(&id) {
+            return false;
+        }
+        push_bounded(&mut self.sent, id, MAX_SENT);
+        true
+    }
 }
 
 /// A room added with `watch`.
@@ -192,6 +209,12 @@ pub enum StoreError {
     Schema { path: String, version: i64 },
     #[error("{0} is read-only; the bot must be able to write its state directory")]
     ReadOnly(String),
+    /// The copy before a migration failed for a reason a restart cannot clear.
+    #[error(
+        "copying {path} before migrating it failed ({why}); free room for one more copy of it, \
+         or make its directory writable, and start again"
+    )]
+    Backup { path: String, why: String },
 }
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -200,7 +223,10 @@ impl StoreError {
     /// Restarting cannot fix it: the operator has to.
     pub fn is_permanent(&self) -> bool {
         match self {
-            StoreError::Schema { .. } | StoreError::ReadOnly(_) | StoreError::Corrupt(_) => true,
+            StoreError::Schema { .. }
+            | StoreError::ReadOnly(_)
+            | StoreError::Corrupt(_)
+            | StoreError::Backup { .. } => true,
             StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => matches!(
                 e.code,
                 rusqlite::ErrorCode::ReadOnly
@@ -212,6 +238,82 @@ impl StoreError {
             _ => false,
         }
     }
+}
+
+/// Whether a failed backup needs the operator: a full disk, no permission or a read-only
+/// mount. A busy database or an I/O hiccup may pass on the next start.
+fn backup_error_is_permanent(e: &StoreError) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull};
+    match e {
+        StoreError::Io(e) => matches!(e.kind(), StorageFull | QuotaExceeded | PermissionDenied | ReadOnlyFilesystem),
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => matches!(
+            e.code,
+            rusqlite::ErrorCode::DiskFull | rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::PermissionDenied
+        ),
+        _ => false,
+    }
+}
+
+/// Copy the database to `<path>.pre-v<SCHEMA_VERSION>` (mode 0600) before migrating it,
+/// so the operator can go back by hand. A copy already there is kept when its `user_version`
+/// is below the live one (`version`) and its sync token equals the live one: an interrupted
+/// run of this migration made it, and nothing synced since. Any other
+/// file there may predate a rollback and the rows written since, so it moves to `.old` and the
+/// copy is redone. The copy goes to a `.tmp` file first and is renamed when whole. Only a full disk,
+/// missing permission or a read-only mount is `StoreError::Backup` (exit 2); other errors
+/// are plain I/O or SQLite errors, which a restart may clear.
+fn backup_before_migrate(conn: &Connection, path: &str, version: i64) -> Result<()> {
+    copy_before_migrate(conn, path, version).map_err(|e| {
+        if backup_error_is_permanent(&e) { StoreError::Backup { path: path.to_owned(), why: e.to_string() } } else { e }
+    })
+}
+
+fn saved_sync_token(c: &Connection) -> rusqlite::Result<Option<String>> {
+    c.query_row("SELECT value FROM meta WHERE key = 'sync_token'", [], |r| r.get(0)).optional()
+}
+
+/// The `user_version` and sync token of `file` if it is a regular file that opens as a database.
+fn copy_state(file: &str) -> Option<(i64, Option<String>)> {
+    std::fs::symlink_metadata(file).ok().filter(std::fs::Metadata::is_file)?;
+    let c = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let version = c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ok()?;
+    Some((version, saved_sync_token(&c).ok()?))
+}
+
+fn copy_before_migrate(conn: &Connection, path: &str, version: i64) -> Result<()> {
+    let backup = format!("{path}.pre-v{SCHEMA_VERSION}");
+    if let Some((v, token)) = copy_state(&backup)
+        && (BASELINE_VERSION..version).contains(&v)
+        && token == saved_sync_token(conn)?
+    {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(&backup).is_ok() {
+        let old = format!("{backup}.old");
+        std::fs::rename(&backup, &old)?;
+        tracing::warn!(backup, old, "moved an earlier backup to .old");
+    }
+    let tmp = format!("{backup}.tmp");
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    crate::secrets::ensure_private_file(Path::new(&tmp))?;
+    // Reads through the connection, so rows still in the WAL are copied too.
+    if let Err(e) = conn.execute("VACUUM INTO ?1", [&tmp]) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    std::fs::File::open(&tmp)?.sync_all()?;
+    std::fs::rename(&tmp, &backup)?;
+    // The copy is whole and in place; a directory that cannot sync only risks the name.
+    if let Some(dir) = Path::new(&backup).parent().filter(|d| !d.as_os_str().is_empty())
+        && let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all())
+    {
+        tracing::warn!(error = %e, dir = %dir.display(), "could not sync the directory after the backup");
+    }
+    tracing::info!(backup, "copied the database before migrating it");
+    Ok(())
 }
 
 /// Run the steps after `from`, each in its own transaction with its version bump.
@@ -267,6 +369,9 @@ impl Store {
         if version != 0 {
             if !(BASELINE_VERSION..=SCHEMA_VERSION).contains(&version) {
                 return Err(StoreError::Schema { path: path.to_owned(), version });
+            }
+            if version < SCHEMA_VERSION && path != ":memory:" {
+                backup_before_migrate(conn, path, version)?;
             }
             return migrate(conn, version, MIGRATIONS);
         }
@@ -678,7 +783,7 @@ impl Store {
 
     /// How many events of each kind were recorded, for one room or (`None`) all rooms.
     pub fn stats(&self, room: Option<&RoomId>) -> Result<HashMap<String, u64>> {
-        // Two statements: `?1 IS NULL OR room_id = ?1` would scan instead of using `stats_by_room`.
+        // Two statements: `?1 IS NULL OR room_id = ?1` would scan instead of using `stats_by_room_time`.
         let (sql, args) = match room {
             Some(room) => {
                 ("SELECT kind, COUNT(*) FROM stats_events WHERE room_id = ?1 GROUP BY kind", vec![room.as_str()])
@@ -886,6 +991,150 @@ mod tests {
         s.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap()
     }
 
+    /// A database at version 6 (before the `stats_by_room_time` index) with one stat row.
+    fn v6_database(path: &Path) {
+        let r: OwnedRoomId = "!r:example.org".try_into().unwrap();
+        let s = Store::open(path).unwrap();
+        s.record_stat(1000, &r, "passed").unwrap();
+        s.exec("DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 6;");
+    }
+
+    fn backup_path(path: &Path) -> String {
+        format!("{}.pre-v{SCHEMA_VERSION}", path.display())
+    }
+
+    /// `user_version` and the `stats_events` row count of a copy, or `None` for a file that
+    /// is not a database.
+    fn copy_facts(file: &str) -> Option<(i64, i64)> {
+        let c = Connection::open(file).ok()?;
+        let v = c.pragma_query_value(None, "user_version", |r| r.get(0)).ok()?;
+        let n = c.query_row("SELECT count(*) FROM stats_events", [], |r| r.get(0)).unwrap_or(-1);
+        Some((v, n))
+    }
+
+    /// A partial copy left by a crash, or by the build that wrote the final name directly,
+    /// is never trusted: it moves to `.old` and the copy is redone.
+    #[test]
+    fn a_partial_migration_copy_is_redone() {
+        let dir = TempDir::new("schema-tmp");
+        let path = dir.db();
+        v6_database(&path);
+        let backup = backup_path(&path);
+        let tmp = format!("{backup}.tmp");
+        std::fs::write(&tmp, b"half a database").unwrap();
+        drop(Store::open(&path).unwrap());
+        assert!(std::fs::metadata(&tmp).is_err(), "the temp copy is renamed");
+        assert_eq!(copy_facts(&backup), Some((6, 1)));
+
+        // A file under the final name that is not a database, and an older `.old`.
+        let path = dir.join("second.db");
+        v6_database(&path);
+        let backup = backup_path(&path);
+        std::fs::write(&backup, b"half a database").unwrap();
+        std::fs::write(format!("{backup}.old"), b"older").unwrap();
+        drop(Store::open(&path).unwrap());
+        assert_eq!(copy_facts(&backup), Some((6, 1)));
+        assert_eq!(std::fs::read(format!("{backup}.old")).unwrap(), b"half a database");
+    }
+
+    /// An earlier copy at the live version moves to `.old`: it may predate a rollback and the
+    /// rows the older build wrote since. One below it is kept.
+    #[test]
+    fn an_existing_backup_is_redone_at_the_live_version() {
+        let dir = TempDir::new("schema-keep");
+        let path = dir.db();
+        v6_database(&path);
+        let backup = backup_path(&path);
+        let c = Connection::open(&backup).unwrap();
+        c.execute_batch("CREATE TABLE stats_events(x); PRAGMA user_version = 6;").unwrap();
+        drop(c);
+        drop(Store::open(&path).unwrap());
+        assert_eq!(copy_facts(&backup), Some((6, 1)), "redone from the live database");
+        assert_eq!(copy_facts(&format!("{backup}.old")), Some((6, 0)), "the stale copy is kept as .old");
+
+        // A copy below the live version is from an interrupted run of this migration: kept.
+        let path = dir.join("other.db");
+        v6_database(&path);
+        let backup = backup_path(&path);
+        let c = Connection::open(&backup).unwrap();
+        c.execute_batch(
+            "CREATE TABLE stats_events(x); CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             PRAGMA user_version = 5;",
+        )
+        .unwrap();
+        drop(c);
+        drop(Store::open(&path).unwrap());
+        assert_eq!(copy_facts(&backup), Some((5, 0)), "the earlier copy stays");
+        assert!(std::fs::metadata(format!("{backup}.old")).is_err());
+
+        // One whose sync token differs is left from an older finished upgrade: redone.
+        let path = dir.join("third.db");
+        v6_database(&path);
+        let backup = backup_path(&path);
+        let c = Connection::open(&backup).unwrap();
+        c.execute_batch(
+            "CREATE TABLE stats_events(x); CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('sync_token', 'older'); PRAGMA user_version = 5;",
+        )
+        .unwrap();
+        drop(c);
+        drop(Store::open(&path).unwrap());
+        assert_eq!(copy_facts(&backup), Some((6, 1)), "redone from the live database");
+    }
+
+    /// A copy that cannot be made because the directory blocks it is a plain I/O error that a
+    /// restart may clear, not `Backup` (exit 2).
+    #[test]
+    fn a_blocked_migration_copy_is_transient() {
+        let dir = TempDir::new("schema-fail");
+        let path = dir.db();
+        v6_database(&path);
+        let tmp = format!("{}.tmp", backup_path(&path));
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::write(format!("{tmp}/x"), b"x").unwrap();
+        let Err(e) = Store::open(&path) else { panic!("opened") };
+        assert!(matches!(e, StoreError::Io(_)) && !e.is_permanent(), "{e}");
+    }
+
+    /// Only a full disk, missing permission or a read-only mount stop the start for good.
+    #[test]
+    fn only_disk_permission_and_read_only_backup_errors_are_permanent() {
+        use std::io::{Error, ErrorKind};
+        let io = |k| StoreError::Io(Error::from(k));
+        let sqlite = |code| StoreError::Sqlite(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None));
+        for k in [ErrorKind::StorageFull, ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
+            assert!(backup_error_is_permanent(&io(k)), "{k:?}");
+        }
+        for k in [ErrorKind::Interrupted, ErrorKind::IsADirectory, ErrorKind::Other, ErrorKind::TimedOut] {
+            assert!(!backup_error_is_permanent(&io(k)), "{k:?}");
+        }
+        for code in [rusqlite::ffi::SQLITE_FULL, rusqlite::ffi::SQLITE_READONLY, rusqlite::ffi::SQLITE_PERM] {
+            assert!(backup_error_is_permanent(&sqlite(code)), "{code}");
+        }
+        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_IOERR, rusqlite::ffi::SQLITE_LOCKED] {
+            assert!(!backup_error_is_permanent(&sqlite(code)), "{code}");
+        }
+    }
+
+    /// A directory that refuses the copy file is `Backup`, which exits 2.
+    #[test]
+    fn a_migration_copy_without_permission_is_permanent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("schema-perm");
+        let path = dir.db();
+        v6_database(&path);
+        let conn = Connection::open(&path).unwrap();
+        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let root = std::fs::write(dir.join("probe"), b"").is_ok();
+        let r = backup_before_migrate(&conn, &path.display().to_string(), 6);
+        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if root {
+            return; // permissions do not apply to this user
+        }
+        let Err(e) = r else { panic!("copied") };
+        assert!(matches!(e, StoreError::Backup { .. }) && e.is_permanent(), "{e}");
+    }
+
     /// A version 3 database (before `watched`) is upgraded in place and keeps its rows.
     #[test]
     fn a_version_3_database_gets_the_watched_table() {
@@ -895,12 +1144,26 @@ mod tests {
         {
             let s = Store::open(&path).unwrap();
             s.record_stat(1000, &r, "passed").unwrap();
-            s.exec("DROP TABLE watched; DROP TABLE room_names; PRAGMA user_version = 3;");
+            s.exec("DROP TABLE watched; DROP TABLE room_names; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 3;");
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(version(&s), SCHEMA_VERSION);
         assert_eq!(s.stats(Some(&r)).unwrap()["passed"], 1);
         assert!(s.watched().unwrap().is_empty());
+        drop(s);
+
+        // The copy taken before the migration is the version 3 database, private.
+        let backup = format!("{}.pre-v{SCHEMA_VERSION}", path.display());
+        let meta = std::fs::metadata(&backup).unwrap();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777, 0o600);
+        let old = Connection::open(&backup).unwrap();
+        assert_eq!(old.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), 3);
+        let n: i64 = old.query_row("SELECT count(*) FROM stats_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        // A current database is not copied again.
+        std::fs::remove_file(&backup).unwrap();
+        drop(Store::open(&path).unwrap());
+        assert!(std::fs::metadata(&backup).is_err());
     }
 
     /// A version 4 database (before `room_names`) is upgraded in place and keeps its rows.
@@ -913,7 +1176,7 @@ mod tests {
         {
             let s = Store::open(&path).unwrap();
             s.add_watched(&r, Some("main"), &by, 1).unwrap();
-            s.exec("DROP TABLE room_names; PRAGMA user_version = 4;");
+            s.exec("DROP TABLE room_names; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 4;");
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(version(&s), SCHEMA_VERSION);
@@ -962,6 +1225,21 @@ mod tests {
         assert!(!s.remove_watched(&a).unwrap());
         let left: i64 = s.conn.query_row("SELECT COUNT(*) FROM watched", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 2);
+    }
+
+    /// `stats_since` reads one room's recent rows through the index, without a table scan.
+    #[test]
+    fn stats_since_uses_the_room_time_index() {
+        let s = Store::memory().unwrap();
+        let plan: Vec<String> = s
+            .conn
+            .prepare("EXPLAIN QUERY PLAN SELECT kind, COUNT(*) FROM stats_events WHERE room_id = ?1 AND ts >= ?2 GROUP BY kind")
+            .unwrap()
+            .query_map(params!["!r:x", 0], |r| r.get(3))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert!(plan.iter().any(|p| p.contains("stats_by_room_time")), "{plan:?}");
     }
 
     #[test]

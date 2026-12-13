@@ -3,6 +3,55 @@
 All notable changes. The format follows [[https://keepachangelog.com/en/1.1.0/][Keep a Changelog]], and versions follow [[https://semver.org/][Semantic Versioning]].
 
 * 0.1.1-rc1 (unreleased)
+- Fixed: a moderator's ~kick~ command became a ban when the user's kicks reached ~ban_after~, though the moderator might lack the room's ban level. It is now always a kick.
+- Fixed: redactions went on after an HTTP 401 (a lost token). They now stop like after a 403.
+- Fixed: a corrupt negative time in the stored timed ~enable~/~disable~ or prune clock overflowed and stopped the bot at every start. Both are held at 0.
+- Fixed: a client that kept renaming the bot got a log-room warning every minute. A running fight now warns once.
+- Fixed: the ~unwatch~ reply said pending users were let in. Their rows stay for 30 days, and a ~watch~ in that time checks them again.
+- Changed: templates may name ~{user}~ at most 8 times. A stored ~notice_template~ or ~pass_template~ with more makes the bot ignore that room's stored settings, except ~enabled~, until it is fixed.
+- Fixed: a deadline's history check had no time limit and did not stop at shutdown. It holds a shared request slot, so it now ends after 650 s or at shutdown, like a room scan.
+- Fixed: an admin's DM invite waited behind up to 32 queued refusals of stranger invites. Accepts now use the shared request slots.
+- Fixed: an HTTP 408 from a proxy made a kick fail for good. It is retried like a server error.
+- Fixed: when a timed ~disable~ ended, the room kept a stored ~enabled = true~, so a later edit of ~enabled~ in the config file had no effect. The reversal now goes back to the file's value.
+- Fixed: refusing an invite also left every room named as the invite room's predecessor, which the inviting server sets. A stranger could make the bot leave a watched room, and a room naming itself hung the bot. Refusals now leave only the invite room.
+- Fixed: restoring ~state.db.pre-v<N>~ by copy left a stale backup, and the next upgrade kept it. A second rollback lost what the older build wrote. A copy at the live version, or one with another sync token, is now made again (the earlier one moves to ~.old~). The restore recipe moves the file and keeps the newer database aside; it now covers the container too.
+- Fixed: a limited sync during the deadline's history check still kicked the user, though the answer might be in the gap. The check runs again once first; in a raid, where every sync is limited, more retries would delay kicks and use up the retries a read error needs.
+- Fixed: a kick from a client by a moderator without the room's redact level redacted the user's messages under ~redact_on_removal~. The commands already refused this.
+- Fixed: ~disable <time>~ on a disabled room (or ~enable <time>~ on an enabled one) turned it the other way when the timer ran out. Such a command now sets no timer and leaves a running one as it is.
+- Fixed: redactions went on after an HTTP 403, a timeout or a server error for every queued message, 60 s each on a hung server. The first such failure now drops the rest. The log line says the messages were sent for redaction.
+- Fixed: room history scans used the request slots of kicks' deadline checks and read up to 50 pages. During a raid, every limited sync voided the running scan and started another. Now one scan runs at a time on its own slot, reads at most 10 pages, and a room starts at most one per 30 seconds.
+- Fixed: messages a room scan found were dropped when a limited sync came during it. They always count now. The scan reads the users with the earliest deadlines first.
+- Fixed: a history page that got HTTP 429 or failed ended the scan, and its users were never scanned again. A 429 is asked once more after ~retry_after~, and users the scan did not reach are checked on their own at their deadline.
+- Fixed: the idle loop did not wake when a scan's pause ended. Rows loaded for a room that returns, or after a config reload, start a scan.
+- Fixed: redactions took the slots of challenge notices, and a rate-limited one was dropped after one retry. They now run one at a time with their own queue of 512 and wait the server's ~retry_after~ for up to 5 minutes per request batch. Shutdown also waits for a running scan.
+- Fixed: ~redact_on_removal~ skipped a kick or ban seen in the first batch after a start, because the bot's powers were not read yet. They are read first now.
+- Fixed: after ~redact_on_removal~ redacted a user's messages, a rejoin and a second kick sent the same event IDs again. The sent IDs are forgotten now.
+- Fixed: a ~kick~ or ~ban~ command from a moderator redacted the user's messages even when the moderator lacked the room's redact level. It now removes without redacting and the reply says so. Bot admins are not limited.
+- Fixed: a ~ban~ command for a user who had left did not redact their messages, while the same ban from a client did. It now does, once per join.
+- Fixed: refused invites from a bot admin shared the 20 log lines an hour with strangers, so a flood hid them. Admins now have 5 lines of their own.
+- A ~SOURCE_DATE_EPOCH~ that is not a number now makes the build print a warning; the build time was silently the current time.
+- ~docs/install.org~ lists the steps to restore ~state.db.pre-v<N>~, and ~docs/configuration.org~ notes that ~redact_on_removal~ covers the last 128 messages per user.
+- ~notice_template~ allows ~{user}~ at most 8 times, as ~pass_template~ does. A longer one made an event over 64 KiB. The bot refuses such a config at start.
+- Fixed: a scan that never reported back (shutdown race, panic) stopped room scans in that room until a restart.
+- Fixed: a room dropped and watched again could reuse an old scan's gap number, so some users skipped the room scan.
+- Fixed: while a room waited between scans, every engine turn walked all pending entries; now only once its pause ends.
+- Fixed: an invite's inviter and ~is_direct~ came from the first matching member event in its stripped state, which the inviting server supplies. The bot now reads the last one, the invite its own server appends, so a forged admin invite is not accepted.
+- Fixed: an admin's DM invite during an invite flood could be dropped and never answered. Only refusals are capped now.
+- Fixed: ~redact_on_removal~ skipped messages that changed no counter, such as answers after ~max_attempts~. It now covers every message while pending, up to 128.
+- Fixed: a failed copy of ~state.db~ before a migration exited with code 1, so systemd retried the full copy 15 times. It now exits with code 2 and says to free room for one more copy.
+- Fixed: a timed ~enable~ or ~disable~ outlived an edit of ~enabled~ in the config file. A reload that changes it cancels the timer.
+- Fixed: release builds showed the build machine's clock as the build time. ~release.yml~ and the Containerfile set ~SOURCE_DATE_EPOCH~ to the commit time.
+- Fixed: a moderator's ~kick~ or ~ban~ command now needs the room's own ~kick~ or ~ban~ power level as well as more power than the target. Before, a power level 50 moderator could ban through the bot in a room where banning needs 100. Bot admins are not limited.
+- Fixed: the bot tracked at most 10,000 members per room. In a larger room, a member who changed their profile after a sync gap was challenged as a new joiner.
+- Fixed: a code-mode challenge notice with long ~notice_template~ lines could pass the 64 KiB event limit. It now names fewer users when plain text plus HTML would pass 16 KiB.
+- After a sync gap or a restart, one history scan per room reads for up to 50 pending users. Before, each pending user got their own scan of up to 10 requests at their deadline; 5,000 pending users could cost 50,000 requests.
+- With ~admin_room_only = false~ (or no control room), the bot accepts a DM invite from an admin, so DM commands work. Before, it refused every DM invite.
+- ~allow_insecure_http = true~ in ~[matrix]~ allows an ~http://~ homeserver that is not localhost, such as ~http://synapse:8008~ on a container network. The setup wizard asks before using one. The service log warns at start.
+- ~state.db~ moves to schema version 7: a ~(room_id, ts)~ index for ~stats~, ~rooms~ and the daily summary. An older build refuses it; ~state.db.pre-v7~ is the copy from before.
+- The image tag in the docs, the Quadlet unit and the landing page now follow ~Cargo.toml~ (~0.1.1-rc1~); a test fails when they drift.
+- Overflow kicks (room over ~max_pending_per_room~) use ~overflow_reason~, now "The room is busy; try again later" by default. Before, they used ~kick_reason~, which says the user did not complete a check they were never given.
+- A refused invite reaches the log room once per room per hour, and at most 20 rooms an hour; the service log keeps every one. Room names in log lines are cut to one line of 80 bytes. Invite answers have their own request slot and a queue of 32, so an invite flood holds up neither kicks and bans nor challenge notices.
+- Before a migration, ~state.db~ is copied to ~state.db.pre-v<N>~ (mode 0600), through a temporary file, so a crash or a full disk never leaves a partial copy under that name. It keeps user IDs past the 30-day retention: delete it once the new version runs well.
 - ~disable <room> 6h~ turns checks off for a set time, then on again; ~enable <room> 6h~ is the reverse (1m to 30d). The timer survives a restart. A plain ~enable~/~disable~, ~set enabled~, ~unset enabled~ or ~reset~ cancels it, and ~config~ and ~status~ show the time left.
 - ~redact_on_removal~ (off by default) redacts a pending joiner's messages when a moderator, another bot or a ~kick~ or ~ban~ command removes them. An unban does not count. It needs the redact power and does nothing in dry run.
 - ~nick~ sets the bot's display name in a room (~nick lobby "Hallpass"~, or a ~[[room]]~ / ~[defaults]~ key). The bot sets it at start, on ~watch~ and on a reload when the name differs, and logs ~[Nick]~. ~unset nick~ puts the profile name back. A room without ~nick~ is left alone. A ~nick~ removed from the file puts the profile name back on the next reload or restart, if the name is still the one the bot set. A rename of the bot (a profile change, or another client logged in as the bot) is undone within a minute, at most once a minute per room; a second rename inside that minute gets ~[Warning] nick~ and is put back when the minute is up. A late result of an earlier ~nick~ change sends the current one again. ~nick~ and ~short~ are now reserved words: a ~[[room]] name~ that uses one is dropped with a warning, and the room runs without a name.
@@ -19,7 +68,7 @@ All notable changes. The format follows [[https://keepachangelog.com/en/1.1.0/][
 - ~rename~ sets or clears the command name of any watched room. Names of config-file rooms are stored in a new table, and ~state.db~ moves to schema version 5.
 - The default ~command_prefix~ is now ~.hallpass~ (was ~!hallpass~). Set ~command_prefix = "!hallpass"~ to keep the old one.
 - The README is now a short overview. User docs moved to ~docs/~ (how it works, install, commands, configuration) and ship in the release archive. A one-page website is in ~site/~, published by ~pages.yml~.
-- ~version~ replies with the version, git revision, target and compiler. Builds without ~.git~ take the revision from ~HALLPASS_REVISION~; the container and release builds set it. ~help~ shows the revision too.
+- ~version~ replies with the version, git revision, build time (UTC; ~SOURCE_DATE_EPOCH~ if set), target and compiler. Builds without ~.git~ take the revision from ~HALLPASS_REVISION~; the container and release builds set it. ~help~ shows the revision too.
 
 * 0.1.0 (unreleased)
 - Per-room checks in four modes (~any~, ~count~, ~phrase~, ~code~) with a timeout and ~max_attempts~. Ban escalation uses ~ban_after~ and ~ban_window~. Exemptions cover power level, allow lists, manual exemptions, earlier passes and invites from a moderator.
