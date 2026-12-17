@@ -320,6 +320,8 @@ pub async fn build_client(homeserver: &str, paths: &Paths, passphrase: &str) -> 
         .homeserver_url(homeserver)
         .sqlite_store(&paths.sdk, Some(passphrase))
         .handle_refresh_tokens()
+        // Unused here, and an error in it would fail the whole sync.
+        .with_event_cache(false)
         .with_encryption_settings(EncryptionSettings {
             // Done by hand below, so a server that wants UIA gets the password.
             auto_enable_cross_signing: false,
@@ -471,7 +473,7 @@ const REFRESH_RETRY: Duration = Duration::from_secs(2);
 const REFRESH_RETRY_MAX: Duration = Duration::from_secs(120);
 
 /// Whether the homeserver itself refused the refresh token. A timeout, DNS failure or 5xx
-/// is not a refusal: the SDK reports those as `UnknownToken` too, and a retry can work.
+/// is not a refusal: the sync loop retries, and the SDK refreshes again with it.
 pub fn refresh_rejected(e: &RefreshTokenError) -> bool {
     match e {
         RefreshTokenError::RefreshTokenRequired | RefreshTokenError::OAuth(_) => true,
@@ -539,8 +541,8 @@ fn drain(changes: &mut broadcast::Receiver<SessionChange>) {
 }
 
 /// Keep the saved session current as tokens refresh. An unknown-token report means the
-/// SDK's refresh failed for some reason, so refresh again: stop (exit 3) only when the
-/// server rejects the refresh token. A failed save is retried every minute: the old
+/// server rejected the SDK's refresh (or there is no refresh token); refresh once more, and
+/// stop (exit 3) when that is rejected too. A failed save is retried every minute: the old
 /// refresh token is dead once the new one is used.
 pub fn watch_session(client: &Client, path: PathBuf, audit: Audit, shutdown: watch::Sender<bool>, exit: Arc<AtomicU8>) {
     let mut changes = client.subscribe_to_session_changes();

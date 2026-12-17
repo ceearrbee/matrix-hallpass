@@ -9,14 +9,8 @@ yanked = "deny"
 # Each exception names why it is acceptable and when to drop it. Re-check on every
 # matrix-sdk upgrade.
 ignore = [
-    # SQLite < 3.54 page-cache read with a crafted db/-wal pair. Local only: the writer
-    # already owns the bot's 0700 state dir. matrix-sdk-sqlite 0.19.1 pins rusqlite 0.40;
-    # drop when matrix-sdk moves to rusqlite >= 0.41.
-    { id = "RUSTSEC-2026-0459", reason = "local-only; needs write access to the 0700 state dir; blocked on matrix-sdk-sqlite" },
-    # Unmaintained, no known vulnerability; used by matrix-sdk 0.19.1 with no safe upgrade.
-    { id = "RUSTSEC-2026-0319", reason = "unmaintained only; transitive via matrix-sdk 0.19.1" },
-    # Unmaintained, no known vulnerability; transitive via matrix-sdk 0.19.1 -> oauth2 5.0.0.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained only; transitive via matrix-sdk 0.19.1" },
+    # Unmaintained, no known vulnerability; transitive via matrix-sdk 0.21.0 -> oauth2 5.0.0.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained only; transitive via matrix-sdk 0.21.0" },
 ]
 
 [licenses]

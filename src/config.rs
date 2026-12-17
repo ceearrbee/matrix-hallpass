@@ -61,6 +61,12 @@ pub const CHALLENGE_BATCH_WINDOW: Duration = Duration::from_secs(2);
 pub const AUDIT_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 /// How long `stats` events are kept.
 pub const STATS_RETENTION: Duration = Duration::from_secs(30 * 86_400);
+/// How long daily stats rollups are kept (in days).
+pub const DAILY_STATS_RETENTION_DAYS: i64 = 365;
+/// Default window for `.hallpass report` when no window is specified.
+pub const DEFAULT_REPORT_DAYS: u32 = 30;
+/// Maximum window for `.hallpass report`.
+pub const MAX_REPORT_DAYS: u32 = 365;
 /// Event types that count as activity in modes `any` and `count`. An encrypted event
 /// the bot cannot decrypt counts too.
 pub const COUNTED_EVENT_TYPES: &[&str] = &["m.room.message", "m.sticker"];
@@ -258,6 +264,15 @@ impl Default for Policy {
 }
 
 impl Policy {
+    /// Whether a key that `layer` sets changed from `old` to `new` (the file's values) while
+    /// `self`, the policy in effect, has another value.
+    pub fn hides_change(&self, old: &Policy, new: &Policy, layer: &PolicyLayer) -> bool {
+        macro_rules! hides {
+            ($($f:ident),*) => { false $(|| (layer.$f.is_some() && old.$f != new.$f && self.$f != new.$f))* };
+        }
+        policy_keys!(hides)
+    }
+
     /// Apply a layer on top of this policy.
     pub fn apply(&mut self, l: &PolicyLayer) {
         macro_rules! set {
@@ -599,7 +614,7 @@ pub(crate) fn check_room_name(name: &str) -> Result<(), String> {
         return Err(format!("name must be 1-{MAX_ROOM_NAME} of a-z, 0-9, - and _"));
     }
     if crate::commands::is_reserved_word(name) {
-        return Err(format!("name `{name}` is a command, setting or keyword; pick another"));
+        return Err(format!("name `{name}` is a command, setting, keyword, number or time; pick another"));
     }
     Ok(())
 }
@@ -673,7 +688,7 @@ impl Config {
         for room in &mut self.rooms {
             if let Some(name) = room.name.take_if(|n| crate::commands::is_reserved_word(n)) {
                 self.dropped_names.push(format!(
-                    "room {}: name `{name}` is now a command, setting or keyword; using the room without a name",
+                    "room {}: name `{name}` is now a command, setting, keyword, number or time; using the room without a name",
                     room.id
                 ));
             }
@@ -1135,7 +1150,7 @@ admins = ["@admin:example.org"]
     /// A room name that a newer build reserved is dropped with a warning; the bot still starts.
     #[test]
     fn a_reserved_room_name_in_the_file_is_dropped_not_fatal() {
-        for word in ["short", "nick"] {
+        for word in ["short", "nick", "7d", "30"] {
             let text = format!("{BASE}\n[[room]]\nid = \"!a:example.org\"\nname = \"{word}\"\n");
             let c = Config::parse(&text).unwrap();
             assert_eq!(c.rooms[0].name, None);

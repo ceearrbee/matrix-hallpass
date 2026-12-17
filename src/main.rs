@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! matrix-hallpass: removes joiners who do not pass a per-room check in time.
 
+// The SDK's sync future nests past the default limit of 128 (E0275 on `tokio::spawn`).
+#![recursion_limit = "256"]
+
 mod actions;
 mod audit;
 mod commands;
@@ -404,33 +407,27 @@ async fn run(
     Ok(ExitCode::from(exit.load(Ordering::SeqCst)))
 }
 
-/// Verify `state_dir` is a directory (or its nearest existing ancestor is writable) without creating files.
+/// Check the bot can write in `state`: create and delete a temp file there. A missing
+/// directory is created at start (often by systemd `StateDirectory=` as another user), so
+/// then only its nearest existing ancestor must be a directory.
 fn check_state_dir(state: &std::path::Path) -> Result<(), String> {
-    if state.exists() {
-        let meta = std::fs::metadata(state).map_err(|e| e.to_string())?;
-        if !meta.is_dir() {
-            return Err("exists and is not a directory".to_owned());
-        }
-        if meta.permissions().readonly() {
-            return Err("directory is read-only".to_owned());
-        }
+    let dir = state.ancestors().find(|p| !p.as_os_str().is_empty() && p.exists()).unwrap_or(std::path::Path::new("."));
+    let what = if dir == state { "directory".to_owned() } else { format!("ancestor {}", dir.display()) };
+    if !std::fs::metadata(dir).map_err(|e| e.to_string())?.is_dir() {
+        return Err(format!("{what} is not a directory"));
+    }
+    if dir != state {
         return Ok(());
     }
-    let mut cur = state.parent();
-    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty()) {
-        if p.exists() {
-            let meta = std::fs::metadata(p).map_err(|e| e.to_string())?;
-            if !meta.is_dir() {
-                return Err(format!("ancestor {} is not a directory", p.display()));
-            }
-            if meta.permissions().readonly() {
-                return Err(format!("ancestor {} is read-only", p.display()));
-            }
-            return Ok(());
-        }
-        cur = p.parent();
-    }
-    Ok(())
+    let probe = dir.join(format!(".hallpass-check.{}", std::process::id()));
+    // A probe left by an earlier run with the same pid (every container start is pid 1) is reused.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+        .and_then(|_| std::fs::remove_file(&probe))
+        .map_err(|e| format!("cannot write in {what}: {e}"))
 }
 
 #[cfg(test)]
@@ -491,6 +488,30 @@ mod tests {
         }
         let containerfile = include_str!("../deploy/Containerfile");
         assert!(containerfile.contains(&format!("ARG VERSION={v}\n")), "deploy/Containerfile ARG VERSION");
+    }
+
+    #[test]
+    fn state_dir_check_writes_a_probe_in_the_directory_or_its_nearest_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = crate::testutil::TempDir::new("statedir");
+        std::fs::write(d.join(format!(".hallpass-check.{}", std::process::id())), "old").unwrap();
+        check_state_dir(&d).unwrap();
+        check_state_dir(&d.join("new").join("deeper")).unwrap();
+        assert_eq!(std::fs::read_dir(&*d).unwrap().count(), 0, "the probe is deleted");
+        let file = d.join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(check_state_dir(&file).unwrap_err().contains("not a directory"));
+        assert!(check_state_dir(&file.join("sub")).unwrap_err().contains("not a directory"));
+        let ro = d.join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root writes anyway; there is nothing to test then.
+        if std::fs::File::create(ro.join("x")).is_err() {
+            assert!(check_state_dir(&ro).unwrap_err().contains("cannot write"));
+            // A missing directory is created at start, possibly by systemd as another user.
+            assert!(check_state_dir(&ro.join("new")).is_ok());
+        }
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

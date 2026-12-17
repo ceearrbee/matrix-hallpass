@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # On a v* tag: tests, then a Linux x86_64 binary (glibc >= 2.36), a container image on
-# GHCR and Docker Hub, and a *draft* GitHub release with the binary, checksums, the licence notices
-# and a provenance attestation. Review the draft and publish it by hand.
+# GHCR, a copy of it on Docker Hub (its own job: a Hub failure does not stop the release), and a
+# *draft* GitHub release with the binary, checksums, the licence notices and a provenance
+# attestation. Review the draft and publish it by hand.
 # A tag with a "-" (v0.2.0-rc.1) is a prerelease: Cargo.toml must carry the same
 # version and the release is marked prerelease. The image gets only its :<version> tag
 # here; latest.yml moves :latest when a final release is published.
@@ -137,7 +138,6 @@ jobs:
       packages: write
     outputs:
       ref: ${{ steps.push.outputs.ref }}
-      hub_ref: ${{ steps.push.outputs.hub_ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -160,18 +160,33 @@ jobs:
         id: push
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           repo="ghcr.io/${GITHUB_REPOSITORY,,}"
-          hub="docker.io/${DOCKERHUB_USERNAME,,}/matrix-hallpass"
           v="${GITHUB_REF_NAME#v}"
           echo "$TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           podman push --digestfile digest matrix-hallpass "$repo:$v"
           echo "ref=$repo:$v@$(cat digest)" >> "$GITHUB_OUTPUT"
-          echo "$DOCKERHUB_TOKEN" | podman login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
-          podman push --digestfile hub-digest matrix-hallpass "$hub:$v"
-          echo "hub_ref=$hub:$v@$(cat hub-digest)" >> "$GITHUB_OUTPUT"
+
+  hub:
+    # Copies the GHCR image by digest, so Docker Hub holds the same image. The Docker Hub
+    # account must be the GitHub owner (see latest.yml).
+    needs: image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Copy to Docker Hub
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ needs.image.outputs.ref }}
+          DOCKERHUB_USERNAME: ${{ github.repository_owner }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          hub="docker.io/${DOCKERHUB_USERNAME,,}/matrix-hallpass"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          docker buildx imagetools create --prefer-index=false -t "$hub:${GITHUB_REF_NAME#v}" "$REF"
 
   release:
     needs: [binary, smoke, image]
@@ -192,14 +207,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ needs.image.outputs.ref }}
-          HUB_IMAGE: ${{ needs.image.outputs.hub_ref }}
         run: |
           cat > notes.txt <<NOTES
           See CHANGELOG.org for what changed and docs/install.org for installation.
 
           Container images:
           - \`$IMAGE\`
-          - \`$HUB_IMAGE\`
 
           The binary needs Linux x86_64 with glibc 2.36 or newer. Verify it with
           \`sha256sum -c SHA256SUMS\` or \`gh attestation verify <file> -R $GITHUB_REPOSITORY\`.

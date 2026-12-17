@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use matrix_sdk::attachment::{AttachmentConfig, AttachmentInfo, BaseFileInfo};
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::room::Room;
@@ -137,6 +138,9 @@ pub struct Actions {
     notice_sem: Arc<Semaphore>,
     /// Notices queued or running (see `MAX_QUEUED_NOTICES`).
     notices: Arc<AtomicUsize>,
+    /// Attachment uploads, one at a time, so large uploads cannot starve challenge notices.
+    attachment_sem: Arc<Semaphore>,
+    attachments: Arc<AtomicUsize>,
     /// Invite answers: anyone can invite the bot, so a flood gets its own permit and cap
     /// (`MAX_QUEUED_INVITES`) and cannot hold back challenge notices.
     invite_sem: Arc<Semaphore>,
@@ -165,6 +169,7 @@ pub enum Request {
     Moderate { room: OwnedRoomId, user: OwnedUserId, ban: bool, reason: String, reply_room: OwnedRoomId },
     Challenge { room: OwnedRoomId, body: String, html: Option<String>, users: Vec<Notified>, mention: bool },
     Notice { room: OwnedRoomId, body: String, html: Option<String> },
+    Attachment { room: OwnedRoomId, filename: String, content_type: String, data: Vec<u8> },
     Welcome { room: OwnedRoomId, body: String, users: Vec<OwnedUserId> },
     Redact { room: OwnedRoomId, ids: Vec<OwnedEventId> },
     Invite { room: OwnedRoomId, accept: bool },
@@ -359,6 +364,10 @@ const EVENT_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Notices queued or running at once. Past this they are dropped: with the homeserver
 /// hung, each would otherwise wait for a permit and the queue would grow without bound.
 const MAX_QUEUED_NOTICES: usize = 512;
+/// Attachment uploads queued or running at once; more are dropped with a notice.
+const MAX_QUEUED_ATTACHMENTS: usize = 8;
+/// Maximum HTML report attachment size (bytes) before refusing upload locally.
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 /// Redaction tasks queued or running at once; more are dropped, on a count of their own so
 /// a raid's redactions cannot take the notice slots.
 const MAX_QUEUED_REDACTIONS: usize = 512;
@@ -421,6 +430,22 @@ const MAX_REQUEST_RETRY_WAIT: Duration = Duration::from_secs(10);
 /// How long to wait before the one retry of a request that got a 429, if it should retry.
 fn bounded_retry_delay(e: &matrix_sdk::Error) -> Option<Duration> {
     retry_after(e, Some(DEFAULT_RETRY_AFTER_MS)).map(|d| d.min(MAX_REQUEST_RETRY_WAIT))
+}
+
+/// Whether an upload error is HTTP 413 Payload Too Large, from either a homeserver JSON
+/// response (`M_TOO_LARGE`) or a reverse proxy's HTML error page, or the SDK's own size check.
+fn is_payload_too_large(e: &matrix_sdk::Error) -> bool {
+    if matches!(e, matrix_sdk::Error::Media(matrix_sdk::media::MediaError::MediaTooLargeToUpload { .. })) {
+        return true;
+    }
+    if e.as_client_api_error().is_some_and(|a| a.status_code.as_u16() == 413) {
+        return true;
+    }
+    matches!(
+        e,
+        matrix_sdk::Error::Http(h)
+            if matches!(h.as_ref(), matrix_sdk::HttpError::Reqwest(r) if r.status().is_some_and(|s| s.as_u16() == 413))
+    )
 }
 
 /// `op` under `OP_TIMEOUT`, once more after a 429 (see `bounded_retry_delay`).
@@ -692,6 +717,8 @@ impl Actions {
             redactions: Arc::default(),
             notice_sem: Arc::new(Semaphore::new(notice_concurrency)),
             notices: Arc::default(),
+            attachment_sem: Arc::new(Semaphore::new(1)),
+            attachments: Arc::default(),
             invite_sem: Arc::new(Semaphore::new(1)),
             invites: Arc::default(),
             scan_sem: Arc::new(Semaphore::new(1)),
@@ -720,6 +747,8 @@ impl Actions {
             redactions: Arc::default(),
             notice_sem: Arc::new(Semaphore::new(1)),
             notices: Arc::default(),
+            attachment_sem: Arc::new(Semaphore::new(1)),
+            attachments: Arc::default(),
             invite_sem: Arc::new(Semaphore::new(1)),
             invites: Arc::default(),
             scan_sem: Arc::new(Semaphore::new(1)),
@@ -946,6 +975,92 @@ impl Actions {
         self.post_notice(room_id, body, html, Mentions::new(), "notice", |_| None);
     }
 
+    /// Upload and post a file attachment (e.g. an HTML report).
+    pub fn send_attachment(&self, room_id: OwnedRoomId, filename: String, content_type: mime::Mime, data: Vec<u8>) {
+        record!(
+            self,
+            Request::Attachment {
+                room: room_id,
+                filename: filename.clone(),
+                content_type: content_type.to_string(),
+                data: data.clone(),
+            }
+        );
+        let Some(client) = self.client.clone() else { return };
+        let Some(slot) = take_slot(&self.attachments, MAX_QUEUED_ATTACHMENTS) else {
+            tracing::warn!(room = %room_id, "too many report uploads queued; dropping report attachment");
+            self.post_notice(
+                room_id,
+                "too many report uploads in progress; try again shortly".into(),
+                None,
+                Mentions::new(),
+                "notice",
+                |_| None,
+            );
+            return;
+        };
+        let actions = self.clone();
+        let attachment_sem = self.attachment_sem.clone();
+        let shutdown = self.shutdown.clone();
+        let mut stop = shutdown.clone();
+        let file_size = UInt::try_from(data.len()).ok();
+        tokio::spawn(async move {
+            let permit = tokio::select! {
+                res = attachment_sem.acquire_owned() => match res {
+                    Ok(p) => p,
+                    Err(_) => return,
+                },
+                () = shutting_down(&mut stop) => return,
+            };
+            if *shutdown.borrow() {
+                return;
+            }
+            let Some(room) = client.get_room(&room_id) else {
+                tracing::warn!(room = %room_id, "cannot send report attachment: room not in client");
+                return;
+            };
+            let make_config = || {
+                AttachmentConfig::new()
+                    .info(AttachmentInfo::File(BaseFileInfo { size: file_size }))
+                    .mentions(Some(Mentions::new()))
+            };
+            let first = with_timeout(OP_TIMEOUT, async {
+                room.send_attachment(&filename, &content_type, data.clone(), make_config()).await
+            })
+            .await;
+            let res = match first.as_ref().err().and_then(bounded_retry_delay) {
+                Some(delay) => {
+                    let proceed = tokio::select! {
+                        () = tokio::time::sleep(delay) => true,
+                        () = shutting_down(&mut stop) => false,
+                    };
+                    if !proceed {
+                        return;
+                    }
+                    with_timeout(OP_TIMEOUT, async {
+                        room.send_attachment(&filename, &content_type, data, make_config()).await
+                    })
+                    .await
+                }
+                None => first,
+            };
+            drop(permit);
+            drop(slot);
+            if let Err(e) = res {
+                tracing::warn!(room = %room_id, error = %e, "sending report attachment failed");
+                if *shutdown.borrow() {
+                    return;
+                }
+                let msg = if is_payload_too_large(&e) {
+                    "report is too large for the homeserver; try a shorter window or a single room"
+                } else {
+                    "failed to upload report attachment"
+                };
+                actions.post_notice(room_id, msg.into(), None, Mentions::new(), "notice", |_| None);
+            }
+        });
+    }
+
     /// A pass message that mentions the users it names.
     pub fn welcome(&self, room_id: OwnedRoomId, body: String, html: String, users: Vec<OwnedUserId>) {
         record!(self, Request::Welcome { room: room_id, body: body.clone(), users: users.clone() });
@@ -1098,7 +1213,7 @@ impl Actions {
         let _c = self.redact_sem.acquire().await;
         let _d = self.notice_sem.acquire_many(self.notice_permits).await;
         let _e = self.scan_sem.acquire().await;
-        // Not `invite_sem`: 32 queued refusals on a dead server would outlast TimeoutStopSec.
+        // Not `invite_sem` or `attachment_sem`: queued refusals or large uploads on a dead server would outlast TimeoutStopSec.
     }
 
     /// The SDK client; `None` only in tests.
@@ -1466,6 +1581,8 @@ mod tests {
             redactions: Arc::default(),
             notice_sem: Arc::new(Semaphore::new(1)),
             notices: Arc::default(),
+            attachment_sem: Arc::new(Semaphore::new(1)),
+            attachments: Arc::default(),
             invite_sem: Arc::new(Semaphore::new(1)),
             invites: Arc::default(),
             scan_sem: Arc::new(Semaphore::new(1)),
@@ -1675,5 +1792,27 @@ mod tests {
         a.spawn_notice(async { Some(ActionResult::Cancelled) });
         let got = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
         assert!(matches!(got, Ok(Some(ActionResult::Cancelled))));
+    }
+
+    #[test]
+    fn attachments_past_the_cap_are_dropped_and_slots_come_back() {
+        let (a, _rx) = actions();
+        let slots: Vec<_> = (0..MAX_QUEUED_ATTACHMENTS)
+            .map(|_| take_slot(&a.attachments, MAX_QUEUED_ATTACHMENTS).expect("under the cap"))
+            .collect();
+        assert!(take_slot(&a.attachments, MAX_QUEUED_ATTACHMENTS).is_none());
+        drop(slots);
+        assert!(take_slot(&a.attachments, MAX_QUEUED_ATTACHMENTS).is_some());
+        assert_eq!(a.attachments.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn payload_too_large_matches_json_and_html_413() {
+        assert!(is_payload_too_large(&test_sdk_error(413, r#"{"errcode":"M_TOO_LARGE","error":"too big"}"#,)));
+        assert!(is_payload_too_large(&test_sdk_error(413, "<html>413 Request Entity Too Large</html>")));
+        assert!(!is_payload_too_large(&test_sdk_error(500, "{}")));
+        let sdk =
+            matrix_sdk::media::MediaError::MediaTooLargeToUpload { max: UInt::from(1u8), current: UInt::from(2u8) };
+        assert!(is_payload_too_large(&matrix_sdk::Error::Media(sdk)), "the SDK's own size check");
     }
 }

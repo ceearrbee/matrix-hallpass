@@ -2,7 +2,28 @@
 
 All notable changes. The format follows [[https://keepachangelog.com/en/1.1.0/][Keep a Changelog]], and versions follow [[https://semver.org/][Semantic Versioning]].
 
-* 0.1.1-rc2 (unreleased)
+* 0.1.1-rc3 - 2026-12-17
+** Added
+- ~report [room|all] [days]~ attaches a self-contained HTML report of stats over time (default 30 days, max 365): a plain-language summary with the previous period for windows up to 182 days, a stacked chart with a legend (weekly bars above 60 days, patterns as well as colour), removal reasons, per-room tables and definitions. The charts and tables need JavaScript; without it the file shows a short summary and the definitions. The report filters by room and dates, groups by day, week or month, opens a bar or row to drill down, and sorts every table, marks busy days (3 times the median day, or overflow), shows joins per UTC weekday and hour over the last 30 days, saves tables as CSV, draws a 7-day pass rate and setting-change markers, shows time to pass, the shares of joins that timed out or used up ~max_attempts~, and repeat removals; one inline script is allowed by its CSP hash.
+- New stat kinds ~settings_changed~ (room setting writes) and ~pass_30s~ to ~pass_more~ (time from join to an answered pass), stored in the existing tables.
+- ~just report-js~: a headless Chrome test of the report script (Node 22+, ~CHROME~ sets the browser command).
+- A Docker Hub mirror of the image: the release workflow copies ~:<version>~ from GHCR to Docker Hub, and publishing a final release moves ~:latest~ on both.
+- Schema 8: a ~stats_daily~ table keeps per-day counts for 365 days, backfilled from the 30-day event log. Rolling back to an older build needs the ~state.db.pre-v8~ backup.
+
+** Changed
+- matrix-sdk 0.21.0 (from 0.19.1) and bundled SQLite 3.54.1. matrix-sdk 0.20.1 fixed two security advisories: GHSA-5wm5-prvm-whmh (critical) and GHSA-pmx6-3xfv-mh87 (moderate).
+- Kicks for using up ~max_attempts~ send the fixed reason "Too many wrong answers" in place of ~kick_reason~.
+- ~config bot~ and the other bot-wide commands are refused in watched rooms; send them in the control room.
+- ~matrix-hallpass setup --dry-run~ exits 2 with a usage error; the wizard asks about dry run itself.
+- ~set kick_reason~ and ~set ban_reason~ refuse an empty value.
+- A failed config reload (~SIGHUP~) is posted to the log room as well as the service log.
+- Commands accept curly quotes: ~"~ ends a ~"~ quote and ~”~ ends a ~“~ quote; a mismatched pair such as ~“text“~ ends on the last mark of the command. A curly mark that starts a word opens a quote.
+- ~--check-config~ creates and deletes ~.hallpass-check.<pid>~ in the state directory to test that it is writable; a leftover file from an earlier run is reused.
+- ~setup~ writes ~dry_run = true~ once in ~[defaults]~ instead of in each room, so rooms added later with ~watch~ start in dry run too. ~dryrun <room> off~ still ends it for one room.
+- The Quadlet wizard path says to remove ~Exec=~ so the bot reads ~/data/config.toml~; ~docs/install.org~, ~site/install.html~ and the unit's comment now agree.
+- ~report~ and names that read as a number or a time (~7d~, ~30~) cannot be room names. A config file that uses one keeps the room without a name and logs a warning.
+
+* 0.1.1-rc2 - 2026-12-13
 ** Changed
 - Expand ~site/~ from a single page into a multi-page guide for host sysadmins, room and Space admins, moderators and how the bot works.
 - Print full build metadata in ~--version~ (~matrix-hallpass <version> (<revision>, built <time>, <target>, <rustc>)~) and update release smoke checks to match.

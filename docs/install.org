@@ -8,11 +8,11 @@ Before installing or running the bot:
 3. Get the bot: container image, release binary, or build from source.
 4. In each watched room, give the bot power to kick, redact, and (if using ~ban_after~ or ~.hallpass ban~) ban, then invite it from an account listed in ~bot.admins~.
 
-Start with ~dry_run~ on (the setup wizard turns it on in each room). The bot logs what it would do without kicking anyone. Turn it off with ~.hallpass dryrun off~ in each room.
+Start with ~dry_run~ on (the setup wizard turns it on in ~[defaults]~, so rooms you add later start in dry run too). The bot logs what it would do without kicking anyone. Turn it off with ~.hallpass dryrun <room> off~ in each room; ~dryrun all off~ does not change ~[defaults]~.
 
 * Get the bot
 ** Release binary or container image
-Each [[https://github.com/ceearrbee/matrix-hallpass/releases][release]] has a binary for x86_64 Linux (glibc 2.36 or newer) and a container image on GHCR (~ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc2~) and Docker Hub (~docker.io/ceearrbee/matrix-hallpass:0.1.1-rc2~). On hosts with an older glibc, such as RHEL or AlmaLinux 9 (glibc 2.34), use the container image or build from source. Each release ships ~THIRD-PARTY-LICENSES.txt~ (in the image: ~/usr/share/doc/matrix-hallpass/~).
+Each [[https://github.com/ceearrbee/matrix-hallpass/releases][release]] has a binary for x86_64 Linux (glibc 2.36 or newer) and a container image on GHCR (~ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc3~) and Docker Hub (~docker.io/ceearrbee/matrix-hallpass:0.1.1-rc3~). On hosts with an older glibc, such as RHEL or AlmaLinux 9 (glibc 2.34), use the container image or build from source. Each release ships ~THIRD-PARTY-LICENSES.txt~ (in the image: ~/usr/share/doc/matrix-hallpass/~).
 
 ** Build from source
 You need Rust 1.96 or newer, a C compiler, ~cmake~ and ~clang~. The last two build the bundled SQLite and aws-lc.
@@ -63,14 +63,14 @@ Without ~store_passphrase~, the bot makes a random 64-character hex passphrase o
 matrix-hallpass setup
 # in a container (docker works the same way):
 podman run -it --rm -v matrix-hallpass-data:/data:Z \
-  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc2 setup
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc3 setup
 #+end_src
 
 What it does:
 - Logs in, sets up cross-signing, and makes the store passphrase if none is set.
 - Prints the recovery key once to the terminal. The key is never saved to disk or to the config. Keep it somewhere safe.
 - Writes the config (mode 0600) to the ~--config~ path. The default is ~/etc/matrix-hallpass/config.toml~ if that file exists, else ~config.toml~ in the state directory (~$STATE_DIRECTORY~ or ~./data~).
-- Puts ~dry_run~ on in each room if chosen, then prints starter commands.
+- Puts ~dry_run = true~ in ~[defaults]~ if chosen, then prints starter commands.
 - Run it again to log in as a new device after a revoked token (exit code 3).
 
 ** Without the wizard
@@ -78,14 +78,14 @@ On first start the bot logs in with the ~password~ credential and saves ~session
 
 * Deployment paths
 ** Path A: Podman Quadlet with setup wizard
-The container image ~ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc2~ is distroless, runs as user 65532, with a read-only root and no capabilities. State lives in the volume ~matrix-hallpass-data~ at ~/data~.
+The container image ~ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc3~ is distroless, runs as user 65532, with a read-only root and no capabilities. State lives in the volume ~matrix-hallpass-data~ at ~/data~.
 
 1. Run the setup wizard in the container (above). It writes ~/data/config.toml~ and prints the recovery key.
 2. Copy [[file:../deploy/matrix-hallpass.container][deploy/matrix-hallpass.container]] to ~~/.config/containers/systemd/~.
 3. Because the default Quadlet unit expects ~/etc/matrix-hallpass/config.toml~ and ~Secret=hallpass_password~, edit these 3 directives in ~~/.config/containers/systemd/matrix-hallpass.container~:
    - Remove or comment out ~Secret=hallpass_password,...~
    - Remove or comment out ~Volume=%h/.config/matrix-hallpass/config.toml:...~
-   - Change ~Exec=--config /etc/matrix-hallpass/config.toml~ to ~Exec=--config /data/config.toml~
+   - Remove or comment out ~Exec=--config /etc/matrix-hallpass/config.toml~, so the bot reads ~/data/config.toml~ from the volume
 4. Start the unit:
    #+begin_src sh
    systemctl --user daemon-reload
@@ -154,7 +154,7 @@ Joiners recorded since the migration are lost; pending users from before it retu
 
 * Starting, stopping and exit codes
 - The bot tells systemd it is ready (~sd_notify~) after the first sync. In large rooms that can take minutes, because the bot loads all members. Both units set ~TimeoutStartSec=15min~.
-- ~--check-config~ checks the config, verifies ~state_dir~ and reads the secrets, then exits. Credentials from ~LoadCredential=~ only exist inside the unit. Outside it, set ~CREDENTIALS_DIRECTORY~ to a directory that holds them.
+- ~--check-config~ checks the config, verifies ~state_dir~ by writing and deleting a temporary file there, and reads the secrets, then exits. Run it as the service user, or the write check fails. Credentials from ~LoadCredential=~ only exist inside the unit. Outside it, set ~CREDENTIALS_DIRECTORY~ to a directory that holds them.
 - ~--dry-run~ runs the bot without kicking or banning anyone. All actions are logged and recorded as dry run. Dry run posts no notices. When it ends for a room (a reload or ~set dry_run off~), people who never saw a notice get a new full time limit and a notice.
 - Only one copy of the bot may use a state directory (~<state>/lock~).
 - If writing to SQLite fails with a full disk or an I/O error, the bot exits with code 1 and systemd restarts it. It then reads the events again from the last saved position. A read-only volume or a permission error exits with code 2.

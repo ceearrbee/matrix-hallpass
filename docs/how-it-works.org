@@ -20,7 +20,7 @@ Each room picks one mode:
 |----------+---------------------------------------------------------------------------------------+---------------+------------------------------------------------------------------------------+---------------------------|
 | ~any~    | one ~m.room.message~ or ~m.sticker~ event                                             | lowest        | joins within 2s share 1 group notice                                         | counts as a message       |
 | ~count~  | ~count~ such events                                                                   | low           | joins within 2s share 1 group notice                                         | counts as a message       |
-| ~phrase~ | a text message equal to ~phrase~; case, spacing, quotes and end punctuation are ignored | medium        | joins within 2s share 1 group notice; ignores extra surrounding words        | re-requests keys (3 tries)|
+| ~phrase~ | a text message equal to ~phrase~; case, spacing, quotes and end punctuation are ignored | medium        | joins within 2s share 1 group notice; extra words around it do not match     | re-requests keys (3 tries)|
 | ~code~   | the random 6-character code in their notice                                           | higher        | code notices capped at 2 per 2s per room; works with surrounding text        | re-requests keys (3 tries)|
 
 Details:
@@ -28,6 +28,7 @@ Details:
 - Edits and reactions never count.
 - Prefixing an answer with ~.hallpass <code>~ also works.
 - ~max_attempts~ removes someone early after that many wrong phrase or code answers (with reason `"Too many wrong answers"`). Wrong guesses get no reply until removal.
+- The pass time in ~report~ is measured to the message's own time. For a message found in history or decrypted later, that is the sender's server timestamp, limited to the range from the join to now.
 - In encrypted rooms, ~any~ and ~count~ treat an event the bot cannot decrypt as activity. In ~phrase~ and ~code~ modes, undecryptable events do not pass; before removing someone, the bot asks for keys up to 3 times with a growing wait, in case the room key arrives late.
 
 ** Leaving and rejoining
@@ -78,7 +79,7 @@ What new joiners see:
 - On joining, they get a notice mentioning them (or a group notice during a raid) with the deadline.
 - In ~phrase~ mode, the message must match the phrase (without extra greeting words); in ~code~ mode, the 6-character code can appear inside a sentence.
 - Editing a typoed message does not re-check it; send a new message instead.
-- Message text is never logged. Pending rows for unwatched rooms and ~stats~ are kept for 30 days; ~passed~ and ~exempt~ user IDs are kept until removed with ~.hallpass forget~ or ~.hallpass unexempt~.
+- Message text is never logged. Pending rows for unwatched rooms and ~stats~ are kept for 30 days, the daily counts behind ~report~ (no user IDs) for 365 days; ~passed~ and ~exempt~ user IDs are kept until removed with ~.hallpass forget~ or ~.hallpass unexempt~.
 
 Optional FAQ snippet for room rules:
 #+begin_src text
@@ -95,7 +96,7 @@ Everything is in ~state.db~, a SQLite file in the state directory:
 - exemptions added with ~exempt~
 - settings changed with ~set~
 - rooms added with ~watch~
-- 30 days of ~stats~
+- 30 days of ~stats~, and 365 days of daily counts per room for ~report~
 
 hallpass writes each sync batch and the new sync position in one transaction. On replay it matches joins and messages by event ID and counts nothing twice.
 
@@ -111,4 +112,4 @@ hallpass writes each sync batch and the new sync position in one transaction. On
 - Only tested on Synapse. Load tests: 4000 joiners on a local Synapse with rate limits off, and 60-joiner raids (40 silent) with Synapse's default limits. In those raids, kicks landed 39 to 41 seconds after the deadline at the median, and up to about 3 minutes at most. With the rate-limit override, they landed within 0.2 seconds. Not tested with rooms of 100,000 members or over long runs.
 - On a homeserver you do not run, such as matrix.org, you cannot turn off rate limits for the bot. Kicks in a raid go at the server's rate: with Synapse defaults, about one every 5 seconds after the first 10. A lower ~max_pending_per_room~ and ~ban_after = 1~ cut the number of requests.
 - Pass messages (~pass_template~) wait in memory. A restart drops those not yet posted.
-- ~cargo deny~ ignores three advisories that matrix-sdk 0.19.1 pins (see [[file:../deny.toml][deny.toml]]): the bundled SQLite before 3.54 (only exploitable with write access to the 0700 state directory), ~anymap2~ being unmaintained, and ~chrono~ being unmaintained.
+- ~cargo deny~ ignores one advisory that matrix-sdk 0.21.0 pins (see [[file:../deny.toml][deny.toml]]): ~chrono~ being unmaintained.

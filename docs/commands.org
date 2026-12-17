@@ -26,7 +26,8 @@ Anyone whose power level in the room is at least ~command_power_level~ (50 by de
 | ~help~ (or bare ~.hallpass~)                  | list commands, the version and the source link                                                            |
 | ~version~                                     | version, git revision, build time (UTC), target and compiler                                              |
 | ~status [room]~                               | per-room state: enabled/disabled, mode, timeout, pending count, members, nick, and power levels           |
-| ~stats [room]~                                | counts of checks and outcomes for a room                                                                  |
+| ~stats [room]~                                | counts of checks and outcomes for a room (rolling 30d event log)                                          |
+| ~report [room] [days]~                        | attach an HTML report of stats over time from UTC daily rollups (default 30d, max 365d)                   |
 | ~pending [room]~                              | people who have not passed yet                                                                            |
 | ~pass [room] <user>~                          | let a waiting person in now                                                                               |
 | ~kick [room] <user>~                          | remove a person now; requires the room's kick level and more power than target (admins need neither). Triggers ~redact_on_removal~ if the moderator has redact power |
@@ -50,7 +51,8 @@ These require the sender to be in ~bot.admins~ and are refused inside watched ro
 | command                             | what it does                                                                                          |
 |-------------------------------------+-------------------------------------------------------------------------------------------------------|
 | ~config bot~                        | show ~[bot]~ settings and ~[defaults]~                                                                |
-| ~stats all~                         | counts of checks and outcomes across all rooms                                                        |
+| ~stats all~                         | counts of checks and outcomes across all rooms (rolling 30d event log)                                |
+| ~report all [days]~                 | attach an HTML report of stats over time for all watched rooms from UTC daily rollups (default 30d, max 365d) |
 | ~rooms~ / ~rooms <room>~ / ~rooms short~ | the bot header, then each watched room's names, link, connection, settings, powers, pending, and 7-day stats |
 | ~watch <#alias or !id> [name]~      | watch a room; the bot joins it; saved in SQLite; at most 100 rooms in all                             |
 | ~unwatch <room>~                    | stop watching a room added with ~watch~; waiting people go unchecked; the bot stays in the room       |
@@ -142,8 +144,11 @@ lobby: 0 pending, 8 challenged, 5 passed, 1 timed out, 0 wrong answers, 2 left, 
 * Who may run commands
 - Anyone in ~admins~ may run every command, with no rate limit.
 - Anyone whose power level in a room is at least ~command_power_level~ (50 by default) may run room moderator commands for that room. In the control room, they still need that power level in the room they name.
-- Bot admin commands (~config bot~, ~stats all~, ~rooms~, ~watch~, ~unwatch~, ~rename~, ~summary~, ~maxpending~, ~dryrun all~) need ~admins~ and are refused inside watched rooms.
+- Bot admin commands (~config bot~, ~stats all~, ~report all~, ~rooms~, ~watch~, ~unwatch~, ~rename~, ~summary~, ~maxpending~, ~dryrun all~) need ~admins~ and are refused inside watched rooms.
 - ~version~ answers anyone who may run commands.
+- A ~report~ is one HTML file. Opened in a browser with JavaScript on, it filters by room and dates, groups by day, week or month, opens a bar or row to drill down, sorts every table and saves tables as CSV. Its one inline script is allowed by a hash in the file's Content-Security-Policy and loads nothing from the network. With JavaScript off, the file shows a short summary and the definitions.
+- The report shows outcomes per day with a 7-day pass rate, busy days (3 times the median day's joins, at least 10, or anyone over the pending limit), room setting changes, time from join to pass, joins per UTC weekday and hour over the last 30 days, the share of joins per room that timed out or used up ~max_attempts~, and how many people were removed twice or more in the window (a person removed in two rooms counts once in the report-wide figure; only kicks of people the bot was checking count, while a moderator's kick of anyone else still counts as a removal per day). Where the bot began counting in a room partway through the window, it says "Counts start <date>". Time a room spent unwatched after that counts as days with no joins. The previous-period comparison is left out unless every room with activity in either period has counts for the whole previous one. It holds counts only, no user IDs.
+- Each ~report~ is a file upload that stays in the homeserver's media store. Room moderators can run it at the command rate limit (one every 2 s after a burst of 5). A report still uploading when the bot stops is lost; run it again.
 - The log room only receives records. It does not take commands, unless it is also the control room.
 - Anyone else gets no reply. One exception: a user with ~command_power_level~ in the control room gets ~help~.
 - Each sender may send 5 commands at once, then one every 2 seconds.
@@ -155,7 +160,7 @@ lobby: 0 pending, 8 challenged, 5 passed, 1 timed out, 0 wrong answers, 2 left, 
 - A reload that changes ~homeserver~, ~user_id~ or ~state_dir~ is refused until a restart. ~--dry-run~ stays on.
 - On/off values: ~on~ / ~off~, ~true~ / ~false~, ~yes~ / ~no~, or ~1~ / ~0~.
 - Times: ~90s~, ~10m~, ~1h30m~, ~2d~ (no spaces).
-- Lists (~allow_users~, ~allow_servers~) are separated by spaces or commas. Use ~+item~ / ~-item~ to add or remove without replacing the whole list.
+- Lists (~allow_users~, ~allow_servers~) are separated by spaces or commas. Use ~+item~ / ~-item~ to add or remove without replacing the whole list. The first ~+item~ copies the file's list into the saved setting, so later file edits to that list no longer apply; ~unset allow_users~ follows the file again.
 - Values with spaces go in double quotes: ~.hallpass set phrase "I have read the rules"~.
 - Passing ~""~ to ~passmsg~, ~message~, ~groupmsg~, ~fullmsg~, or ~nick~ saves an explicit empty override (turning ~passmsg~ / ~nick~ off, or restoring built-in text for notices) that overrides ~config.toml~ until ~unset~. Use ~unset <key>~ to revert to ~config.toml~. ~kickmsg~ and ~banmsg~ cannot be empty.
 - When the phrase changes, people already waiting may answer with the old phrase or the new one.

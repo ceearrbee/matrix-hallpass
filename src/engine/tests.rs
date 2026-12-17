@@ -373,9 +373,64 @@ async fn any_message_passes_and_counts_live_even_with_clock_skew() {
     t.feed(vec![Ev::Message(m)]).await;
     assert!(t.pending("@u:x").is_none());
     assert!(t.e.store.is_passed(&room(), &uid("@u:x")).unwrap());
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert_eq!((counts.get("passed"), counts.get("pass_30s")), (Some(&1), Some(&1)), "an answer is timed");
     // Passed users are not challenged again.
     t.feed(vec![leave("@u:x", "$l"), join("@u:x", "$j2", Some(Membership::Leave))]).await;
     assert!(t.pending("@u:x").is_none());
+}
+
+#[tokio::test]
+async fn late_seen_answer_is_timed_by_its_message() {
+    let mut t = T::joined("").await;
+    // The bot sees the answer 2 h after the join (outage or replay); it was sent after 10 s.
+    let joined = now_ms() - 2 * 3_600_000;
+    t.e.entries.get_mut(&T::key("@u:x")).unwrap().p.joined_at = joined;
+    t.e.last_sync_at = joined;
+    let Ev::Message(mut m) = text("@u:x", "$m", "hello") else { unreachable!() };
+    m.ts = joined + 10_000;
+    t.feed(vec![Ev::Message(m)]).await;
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert_eq!((counts.get("pass_30s"), counts.get("pass_more")), (Some(&1), None), "{counts:?}");
+}
+
+#[tokio::test]
+async fn live_answer_with_a_skewed_timestamp_is_clamped_to_the_last_sync() {
+    let mut t = T::joined("").await;
+    let now = now_ms();
+    // Joined 5 min ago; the last sync was 2 s ago, and the server clock claims the answer came 1 s after the join.
+    t.e.entries.get_mut(&T::key("@u:x")).unwrap().p.joined_at = now - 300_000;
+    t.e.last_sync_at = now - 2_000;
+    let Ev::Message(mut m) = text("@u:x", "$m", "hello") else { unreachable!() };
+    m.ts = now - 299_000;
+    t.feed(vec![Ev::Message(m)]).await;
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert_eq!((counts.get("pass_5m"), counts.get("pass_30s")), (Some(&1), None), "{counts:?}");
+}
+
+#[tokio::test]
+async fn history_answer_keeps_its_own_timestamp() {
+    let mut t = T::joined("").await;
+    let now = now_ms();
+    t.e.entries.get_mut(&T::key("@u:x")).unwrap().p.joined_at = now - 300_000;
+    t.e.last_sync_at = now - 2_000;
+    let Ev::Message(mut m) = text("@u:x", "$m", "hello") else { unreachable!() };
+    m.ts = now - 299_000;
+    t.e.apply_message(&T::key("@u:x"), &m, Source::History);
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert_eq!((counts.get("pass_30s"), counts.get("pass_5m")), (Some(&1), None), "{counts:?}");
+}
+
+#[tokio::test]
+async fn pass_after_a_rejoin_is_timed_from_the_rejoin() {
+    let mut t = T::joined("").await;
+    // The first join is 2 h old; the user left and came back just now.
+    t.e.entries.get_mut(&T::key("@u:x")).unwrap().p.joined_at = now_ms() - 2 * 3_600_000;
+    t.feed(vec![leave("@u:x", "$l"), join("@u:x", "$j2", Some(Membership::Leave))]).await;
+    assert!(t.pending("@u:x").is_some_and(|p| p.joined_at >= now_ms() - 5_000));
+    t.feed(vec![text("@u:x", "$m", "hello")]).await;
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert_eq!((counts.get("pass_30s"), counts.get("pass_more")), (Some(&1), None), "{counts:?}");
 }
 
 #[tokio::test]
@@ -916,6 +971,7 @@ async fn commands_auth_and_settings() {
     t.feed(vec![text_in("!control:x", ADMIN, "$c3", ".hallpass set !room:x timeout 1s")]).await;
     assert!(matches!(&t.take()[..], [Request::Notice { body, .. }] if body.contains("between")));
     assert_eq!(t.e.policy(&room()).timeout, Duration::from_secs(300));
+    assert_eq!(t.e.store.stats(Some(&room())).unwrap().get("settings_changed"), Some(&1), "only the saved set counts");
     // With one watched room, control-room commands default to it; unknown rooms are reported.
     t.feed(vec![text_in("!control:x", ADMIN, "$c4", ".hallpass pending")]).await;
     assert!(matches!(&t.take()[..], [Request::Notice { body, .. }] if body == "nobody is pending"));
@@ -1696,6 +1752,8 @@ async fn promotion_passes_in_any_phase() {
     let cancel = t.e.entries[&T::key("@u:x")].cancel.clone();
     t.e.pass_promoted(&room(), 0, |u| if u.as_str() == "@u:x" { UserPower::Finite(50) } else { UserPower::Finite(0) });
     assert!(t.pending("@u:x").is_none());
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert!(counts.keys().all(|k| !k.starts_with("pass_")), "a promotion is not timed: {counts:?}");
     assert!(cancel.load(Ordering::SeqCst));
     assert!(t.pending("@v:x").is_some(), "no power, still pending");
 }
@@ -2044,6 +2102,39 @@ async fn config_reload_updates_policy_and_rejects_identity_changes() {
     let res = t.e.reload_config(bad_cfg).await;
     assert!(res.is_err());
     assert_eq!(t.e.cfg.matrix.homeserver.as_str(), "https://x/");
+}
+
+#[tokio::test]
+async fn reload_warns_about_overrides_only_when_the_file_changed() {
+    let (mut e, rec, audit) = logged();
+    let cfg = |attempts: Option<u32>, timeout: Option<u64>| {
+        let mut c = config("");
+        c.bot.log_room = Some("!log:x".try_into().unwrap());
+        c.rooms[0].policy.max_attempts = attempts;
+        c.rooms[0].policy.timeout = timeout.map(Duration::from_secs);
+        c
+    };
+    // `count` differs from the file throughout and must not cause a warning.
+    let layer = PolicyLayer { timeout: Some(Duration::from_secs(600)), count: Some(7), ..PolicyLayer::default() };
+    e.apply_layer(&room(), &PolicyLayer::default(), layer).unwrap();
+    // The first reload sets the log room; the second changes nothing in the file.
+    e.reload_config(cfg(None, None)).await.unwrap();
+    audit.flush().await;
+    rec.lock().unwrap().clear();
+    e.reload_config(cfg(None, None)).await.unwrap();
+    audit.flush().await;
+    assert!(!format!("{:?}", rec.lock().unwrap()).contains("setting overridden"), "file unchanged");
+    e.reload_config(cfg(Some(3), None)).await.unwrap();
+    audit.flush().await;
+    assert!(!format!("{:?}", rec.lock().unwrap()).contains("setting overridden"), "a key the override does not set");
+    e.reload_config(cfg(Some(3), Some(300))).await.unwrap();
+    audit.flush().await;
+    let reqs = rec.lock().unwrap().clone();
+    assert!(log_lines(&reqs).iter().any(|l| l.contains("setting overridden")), "file changed: {reqs:?}");
+    rec.lock().unwrap().clear();
+    e.reload_config(cfg(Some(3), Some(600))).await.unwrap();
+    audit.flush().await;
+    assert!(!format!("{:?}", rec.lock().unwrap()).contains("setting overridden"), "the file now equals the override");
 }
 
 #[tokio::test]
@@ -4974,6 +5065,20 @@ async fn dryrun_all_off_notifies_unnotified_joiners() {
     assert!(r.starts_with("dry_run = true *"), "{r}");
 }
 
+/// `dry_run` in `[defaults]` outlives `dryrun all off`, and the reply says so.
+#[tokio::test]
+async fn dryrun_all_off_names_rooms_still_dry() {
+    let mut t = T::new("");
+    let mut c = config("");
+    c.defaults.dry_run = Some(true);
+    t.e.reload_config(c).await.unwrap();
+    let r = ask(&mut t, "$d1", "dryrun all off").await;
+    assert_eq!(r, "dry_run = false *; 1 room(s) stay in dry run from their own settings or [defaults]");
+    assert_eq!(ask(&mut t, "$d2", "dryrun all").await, "dry_run = false *", "showing it adds nothing");
+    ask(&mut t, "$d3", "dryrun !room:x off").await;
+    assert_eq!(ask(&mut t, "$d4", "dryrun all off").await, "dry_run = false *");
+}
+
 /// `rename` names a config-file room (stored, wins over the file, `off` clears even the
 /// file's name) and a room added by `watch`; names stay unique across stored rows.
 #[tokio::test]
@@ -5587,6 +5692,7 @@ fn room_names_in_replies_are_flattened_and_bounded() {
     assert_eq!(report::one_line("two\nlines\u{7}here", 80), "two lines here");
     assert_eq!(report::one_line(&"a".repeat(200), 10), "aaaaaaaaaa...");
     assert_eq!(report::one_line("  plain  ", 80), "plain");
+    assert_eq!(report::one_line("a\u{202e}b\u{2066}c\u{2069}d\u{202a}", 80), "abcd", "bidi controls are dropped");
     let o = report::RoomOverview {
         id: room(),
         name: Some("evil\n  health   powers ok".into()),
@@ -6141,4 +6247,307 @@ async fn reload_removing_explicit_default_enabled_true_keeps_timed_toggle() {
     assert_eq!(t.e.toggles.len(), 1);
     t.e.reload_config(config("")).await.unwrap();
     assert_eq!(t.e.toggles.len(), 1, "effective enabled stayed true so the toggle stays");
+}
+
+#[tokio::test]
+async fn report_in_control_room_attaches_html_for_all_watched_rooms() {
+    let r2: OwnedRoomId = "!room2:x".try_into().unwrap();
+    let mut c = config("name = \"lobby\"");
+    c.rooms.push(RoomConfig {
+        id: r2.clone(),
+        name: Some("second".into()),
+        policy: PolicyLayer::default(),
+        from_command: false,
+    });
+    let mut t = T::with_config(c);
+    let now = now_ms();
+    t.e.store.record_stat(now - 5_000, &room(), "passed").unwrap();
+    t.e.store.record_stat(now - 5_000, &r2, "kicked").unwrap();
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c1", ".hallpass report")]).await;
+    let reqs = t.take();
+    let Some(Request::Attachment { room: dst, filename, content_type, data }) =
+        reqs.iter().find(|r| matches!(r, Request::Attachment { .. }))
+    else {
+        panic!("expected attachment, got {reqs:?}");
+    };
+    assert_eq!(dst.as_str(), "!control:x");
+    assert!(
+        filename.starts_with("hallpass-stats-")
+            && std::path::Path::new(filename).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("html")),
+        "{filename}"
+    );
+    assert_eq!(content_type, "text/html; charset=utf-8");
+    let html = String::from_utf8(data.clone()).unwrap();
+    assert!(html.contains("All watched rooms"), "{html}");
+    assert!(html.contains("!room:x") && html.contains("!room2:x"));
+}
+
+#[tokio::test]
+async fn report_all_counts_a_person_removed_in_two_rooms_once() {
+    let r2: OwnedRoomId = "!room2:x".try_into().unwrap();
+    let mut c = config("");
+    c.rooms.push(RoomConfig { id: r2.clone(), name: None, policy: PolicyLayer::default(), from_command: false });
+    let mut t = T::with_config(c);
+    let at = now_ms() - 5_000;
+    let bob = uid("@bob:x");
+    // Two removals in each room: two people per room-sum, but one person over both rooms.
+    for r in [&room(), &r2] {
+        t.e.store.record_stat(at, r, "kicked").unwrap();
+        t.e.store.record_kick(r, &bob, at).unwrap();
+        t.e.store.record_kick(r, &bob, at + 1).unwrap();
+    }
+    t.feed(vec![text_in("!control:x", ADMIN, "$c1", ".hallpass report all")]).await;
+    let reqs = t.take();
+    let Some(Request::Attachment { data, .. }) = reqs.iter().find(|r| matches!(r, Request::Attachment { .. })) else {
+        panic!("expected attachment, got {reqs:?}");
+    };
+    let html = String::from_utf8(data.clone()).unwrap();
+    assert!(html.contains("\"rep\":[0,1]"), "report-wide figure in the data");
+}
+
+/// Kicks are kept longer than the counts of an upgraded database: repeats start with the counts.
+#[tokio::test]
+async fn report_repeats_start_at_the_first_counted_day() {
+    let mut t = T::new("");
+    let now = now_ms();
+    let (bob, ann) = (uid("@bob:x"), uid("@ann:x"));
+    for i in 0..2 {
+        t.e.store.record_kick(&room(), &bob, now - 10 * DAY_MS + i).unwrap();
+        t.e.store.record_kick(&room(), &ann, now - DAY_MS + i).unwrap();
+    }
+    t.e.store.record_stat(now - 2 * DAY_MS, &room(), "kicked").unwrap();
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass report")]).await;
+    let reqs = t.take();
+    let Some(Request::Attachment { data, .. }) = reqs.iter().find(|r| matches!(r, Request::Attachment { .. })) else {
+        panic!("expected attachment, got {reqs:?}");
+    };
+    let html = String::from_utf8(data.clone()).unwrap();
+    assert_eq!(html.matches("\"rep\":[1,0]").count(), 2, "room and report figures count @ann:x only");
+}
+
+/// A quiet room's data starts the day the bot began watching it, joined yet or not.
+#[tokio::test]
+async fn report_of_a_room_with_no_events_starts_at_the_watch_day() {
+    let mut t = T::new("");
+    let today = now_ms().div_euclid(DAY_MS);
+    t.e.check_room(&room(), Vec::new()).await;
+    assert!(t.e.store.first_stat_day(&room()).unwrap().is_some_and(|d| d >= today));
+    let mut t = T::new("");
+    t.e.store.mark_watched(&room(), today - 90).unwrap();
+    t.e.check_room(&room(), Vec::new()).await;
+    t.e.store.record_stat(now_ms(), &room(), "challenged").unwrap();
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass report")]).await;
+    let reqs = t.take();
+    let Some(Request::Attachment { data, .. }) = reqs.iter().find(|r| matches!(r, Request::Attachment { .. })) else {
+        panic!("expected attachment, got {reqs:?}");
+    };
+    let html = String::from_utf8(data.clone()).unwrap();
+    assert_eq!(html.matches(&format!("\"first\":{}", today - 90)).count(), 2, "room and report data");
+    assert!(!html.contains("Counts start 2"), "{html}");
+}
+
+/// The clock is behind at start: the old day would stay the room's first day for good.
+#[tokio::test]
+async fn watch_day_is_not_before_the_last_sync() {
+    let mut t = T::new("");
+    let day = now_ms().div_euclid(DAY_MS) + 10;
+    t.e.clock_anchor = day * DAY_MS;
+    t.e.check_room(&room(), Vec::new()).await;
+    assert_eq!(t.e.store.first_stat_day(&room()).unwrap(), Some(day));
+}
+
+/// The clock was ahead and was corrected: the first counted day is after the report's last day.
+#[tokio::test]
+async fn report_with_only_future_counts_names_no_first_day() {
+    let mut t = T::new("");
+    t.e.store.record_stat(now_ms() + 2 * DAY_MS, &room(), "passed").unwrap();
+    t.feed(vec![text(ADMIN, "$c1", ".hallpass report")]).await;
+    let reqs = t.take();
+    let Some(Request::Attachment { data, .. }) = reqs.iter().find(|r| matches!(r, Request::Attachment { .. })) else {
+        panic!("expected attachment, got {reqs:?}");
+    };
+    let html = String::from_utf8(data.clone()).unwrap();
+    assert!(html.contains("<p>Nothing was recorded in this period.</p>"), "no future start date: {html}");
+    assert_eq!(html.matches("\"first\":null").count(), 2, "room and report data");
+}
+
+#[tokio::test]
+async fn settings_changed_is_recorded_only_when_the_stored_layer_changes() {
+    let mut t = T::new("");
+    let changes = |t: &T| t.e.store.stats(Some(&room())).unwrap().get("settings_changed").copied().unwrap_or(0);
+    // Each command twice: the second changes nothing; `enable` on an enabled room changes nothing.
+    for (i, (cmd, want)) in [("enable", 0), ("set timeout 5m", 1), ("reset", 2)].into_iter().enumerate() {
+        for n in 0..2 {
+            t.feed(vec![text(ADMIN, &format!("$c{i}{n}"), &format!(".hallpass {cmd}"))]).await;
+            t.take();
+            assert_eq!(changes(&t), want, "{cmd} (run {n})");
+        }
+    }
+}
+
+#[tokio::test]
+async fn disabling_over_an_invalid_stored_layer_records_one_change() {
+    let mut t = T::new("");
+    // A stored layer that no longer validates is not in memory; `disable` still stores its key.
+    let bad = PolicyLayer { timeout: Some(Duration::from_secs(1)), ..PolicyLayer::default() };
+    t.e.store.set_overrides(&room(), &bad).unwrap();
+    for n in 0..2 {
+        t.feed(vec![text(ADMIN, &format!("$d{n}"), ".hallpass disable")]).await;
+        t.take();
+    }
+    let counts = t.e.store.stats(Some(&room())).unwrap();
+    assert_eq!(counts.get("settings_changed"), Some(&1), "{counts:?}");
+}
+
+#[tokio::test]
+async fn report_in_watched_room_scopes_to_that_room_and_refuses_all() {
+    let r2: OwnedRoomId = "!room2:x".try_into().unwrap();
+    let mut c = config("name = \"lobby\"");
+    c.rooms.push(RoomConfig {
+        id: r2.clone(),
+        name: Some("second".into()),
+        policy: PolicyLayer::default(),
+        from_command: false,
+    });
+    let mut t = T::with_config(c);
+    let now = now_ms();
+    t.e.store.record_stat(now - 5_000, &room(), "passed").unwrap();
+    t.e.store.record_stat(now - 5_000, &r2, "kicked").unwrap();
+
+    // A moderator in the watched room gets a report scoped to that room only.
+    t.e.test.powers.insert(uid("@mod:x"), 50);
+    t.feed(vec![text("@mod:x", "$c1", ".hallpass report 7d")]).await;
+    let reqs = t.take();
+    let Some(Request::Attachment { room: dst, filename, data, .. }) =
+        reqs.iter().find(|r| matches!(r, Request::Attachment { .. }))
+    else {
+        panic!("expected attachment, got {reqs:?}");
+    };
+    assert_eq!(*dst, room());
+    assert!(filename.contains("lobby"), "{filename}");
+    let html = String::from_utf8(data.clone()).unwrap();
+    assert!(html.contains("!room:x"));
+    assert!(!html.contains("!room2:x"));
+
+    // `report all` is refused in a watched room.
+    t.feed(vec![text(ADMIN, "$c2", ".hallpass report all")]).await;
+    let n = notices(&t.take());
+    assert_eq!(n.len(), 1);
+    assert!(n[0].1.contains("control room"), "{n:?}");
+}
+
+#[tokio::test]
+async fn report_all_requires_admin_in_control_room() {
+    let mut t = T::new("");
+    t.e.test.powers.insert(uid("@mod:x"), 50);
+    t.feed(vec![text_in("!control:x", "@mod:x", "$c1", ".hallpass report all")]).await;
+    let reqs = t.take();
+    assert!(reqs.is_empty(), "non-admin cannot run global report: {reqs:?}");
+}
+
+#[tokio::test]
+async fn prune_stored_keeps_daily_stats_for_365_days_and_prunes_past_365() {
+    let mut t = T::new("");
+    let now = now_ms();
+    let day_40 = now - 40 * DAY_MS;
+    let day_400 = now - 400 * DAY_MS;
+    t.e.store.set_meta("prune_clock", &(now - DAY_MS).to_string()).unwrap();
+    t.e.store.record_stat(day_40, &room(), "passed").unwrap();
+    t.e.store.record_stat(day_400, &room(), "kicked").unwrap();
+    t.after(0);
+
+    // Raw stats_events are pruned after 30 days.
+    assert!(t.e.store.stats(Some(&room())).unwrap().is_empty());
+    // Daily stats keep day_40 (within 365d) and prune day_400 (past 365d).
+    let rows = t.e.store.daily_stats(&room(), 0, i64::MAX).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "passed");
+}
+
+#[tokio::test]
+async fn report_in_control_room_with_one_watched_room_scopes_to_that_room() {
+    let mut t = T::new("name = \"lobby\"");
+    t.e.store.record_stat(now_ms() - 5_000, &room(), "passed").unwrap();
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c1", ".hallpass report")]).await;
+    let reqs = t.take();
+    let Some(Request::Attachment { filename, data, .. }) =
+        reqs.iter().find(|r| matches!(r, Request::Attachment { .. }))
+    else {
+        panic!("expected attachment, got {reqs:?}");
+    };
+    assert!(filename.contains("lobby"), "{filename}");
+    let html = String::from_utf8(data.clone()).unwrap();
+    assert!(!html.contains("All watched rooms"), "{html}");
+    assert!(html.contains("!room:x"));
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c2", ".hallpass report all")]).await;
+    let reqs = t.take();
+    let Some(Request::Attachment { data, .. }) = reqs.iter().find(|r| matches!(r, Request::Attachment { .. })) else {
+        panic!("expected attachment, got {reqs:?}");
+    };
+    let html = String::from_utf8(data.clone()).unwrap();
+    assert!(html.contains("All watched rooms"), "{html}");
+}
+
+#[tokio::test]
+async fn report_db_error_replies_with_db_failed() {
+    let mut t = T::new("");
+    t.e.store.exec("DROP TABLE stats_daily;");
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c1", ".hallpass report")]).await;
+    let reqs = t.take();
+    assert!(!reqs.iter().any(|r| matches!(r, Request::Attachment { .. })), "{reqs:?}");
+    let n = notices(&reqs);
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert!(n[0].1.contains(DB_FAILED), "{n:?}");
+}
+
+#[tokio::test]
+async fn report_in_control_room_moderator_scoping() {
+    let r2: OwnedRoomId = "!room2:x".try_into().unwrap();
+    let mut c = config("name = \"lobby\"");
+    c.rooms.push(RoomConfig {
+        id: r2.clone(),
+        name: Some("second".into()),
+        policy: PolicyLayer::default(),
+        from_command: false,
+    });
+    let mut t = T::with_config(c);
+    t.e.room_mut(&room()).power_cache = Some(make_pl(serde_json::json!({ "@mod:x": 50 })));
+    t.e.room_mut(&r2).power_cache = Some(make_pl(serde_json::json!({})));
+    let now = now_ms();
+    t.e.store.record_stat(now - 5_000, &room(), "passed").unwrap();
+    t.e.store.record_stat(now - 5_000, &r2, "kicked").unwrap();
+
+    t.feed(vec![text_in("!control:x", "@mod:x", "$c1", ".hallpass report lobby")]).await;
+    let reqs = t.take();
+    let Some(Request::Attachment { data, .. }) = reqs.iter().find(|r| matches!(r, Request::Attachment { .. })) else {
+        panic!("expected attachment for moderated room, got {reqs:?}");
+    };
+    let html = String::from_utf8(data.clone()).unwrap();
+    assert!(html.contains("!room:x") && !html.contains("!room2:x"));
+
+    t.feed(vec![text_in("!control:x", "@mod:x", "$c2", ".hallpass report second")]).await;
+    assert!(t.take().is_empty(), "moderator of lobby cannot report second");
+
+    t.feed(vec![text_in("!control:x", "@mod:x", "$c3", ".hallpass report")]).await;
+    assert!(t.take().is_empty(), "non-admin cannot run multi-room report");
+}
+
+#[tokio::test]
+async fn report_in_control_room_with_no_watched_rooms() {
+    let mut c = config("");
+    c.rooms.clear();
+    let mut t = T::with_config(c);
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c1", ".hallpass report")]).await;
+    let reqs = t.take();
+    let Some(Request::Attachment { data, .. }) = reqs.iter().find(|r| matches!(r, Request::Attachment { .. })) else {
+        panic!("expected attachment, got {reqs:?}");
+    };
+    let html = String::from_utf8(data.clone()).unwrap();
+    assert!(html.contains("Nothing was recorded in this period."), "{html}");
+    assert!(html.contains("0 rooms."), "{html}");
 }

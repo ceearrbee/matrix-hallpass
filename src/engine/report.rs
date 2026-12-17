@@ -109,9 +109,14 @@ pub(super) fn join_requirement(p: &Policy, left: Duration, dry: bool) -> String 
     format!("must post {what} within {} or be {fate}; {tail}", Human(left))
 }
 
-/// A text a room's moderators control, on one line and at most `max` bytes.
+/// A text a room's moderators control, on one line and at most `max` bytes. Bidi overrides
+/// and isolates are dropped so a name cannot reorder the text around it.
 pub(super) fn one_line(s: &str, max: usize) -> String {
-    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat: String = s
+        .chars()
+        .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let flat = flat.trim();
     let cut = text::truncate(flat, max);
     if cut.len() < flat.len() { format!("{cut}...") } else { cut.to_owned() }

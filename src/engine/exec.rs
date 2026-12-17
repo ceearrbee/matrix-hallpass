@@ -173,7 +173,17 @@ impl Engine {
             Ok(r) => r,
             Err(s) => Reply::plain(s),
         };
-        self.notice(ev.room.clone(), reply.plain, reply.html);
+        if let Some(att) = reply.attachment {
+            self.send(Outgoing::Attachment {
+                room: ev.room.clone(),
+                filename: att.filename,
+                content_type: att.content_type,
+                data: att.data,
+            });
+        }
+        if !reply.plain.is_empty() {
+            self.notice(ev.room.clone(), reply.plain, reply.html);
+        }
         for more in reply.more {
             self.notice(ev.room.clone(), more.plain, more.html);
         }
@@ -187,7 +197,7 @@ impl Engine {
         ban: bool,
         from: &RoomId,
     ) -> Result<Reply, String> {
-        let room = target.ok_or_else(|| "name a room: add `!room:server` after the user".to_owned())?;
+        let room = target.ok_or_else(|| "name a room: add `!room:server` before the user".to_owned())?;
         let key = (room.to_owned(), user);
         if key.1 == self.bot {
             return Err("cannot moderate the bot itself".to_owned());
@@ -284,6 +294,7 @@ impl Engine {
             Cmd::Enable(d) => self.cmd_enable(actor, &self.need_room(target)?, true, d),
             Cmd::Disable(d) => self.cmd_enable(actor, &self.need_room(target)?, false, d),
             Cmd::Stats { all } => self.cmd_stats(actor, all, target.as_deref()),
+            Cmd::Report { all, days } => self.cmd_report(actor, all, days, target.as_deref()),
             Cmd::RoomList { short } => self.cmd_room_list(actor, short, target.as_deref()).await,
             Cmd::Watch { room, name } => self.cmd_watch(actor, &room, name).await,
             Cmd::Unwatch(room) => self.cmd_unwatch(actor, &room),
@@ -389,12 +400,18 @@ impl Engine {
             }
             _ => "",
         };
+        let show = matches!(change, Change::Show);
         let value = change.map(|on| if on { "on" } else { "off" }.to_owned());
         let mut reply = self.change_bot(actor, config::META_DRY_RUN, "dry_run", value, |o, v| {
             o.dry_run = v.map(|v| v == "on");
         })?;
         if self.cli_dry_run {
             reply.plain.push_str(note);
+        }
+        // `dry_run` in a room or in `[defaults]` (where `setup` writes it) is a separate setting.
+        let dry = self.dry_rooms().len();
+        if !show && !self.cfg.bot.dry_run && dry > 0 {
+            let _ = write!(reply.plain, "; {dry} room(s) stay in dry run from their own settings or [defaults]");
         }
         Ok(reply)
     }
@@ -709,7 +726,8 @@ impl Engine {
     }
 
     fn cmd_set(&mut self, actor: &UserId, room: &RoomId, pairs: &[(String, String)]) -> Result<Reply, String> {
-        let mut layer = self.stored_layer(room)?;
+        let before = self.stored_layer(room)?;
+        let mut layer = before.clone();
         let base = self.policy(room);
         for (key, value) in pairs {
             if matches!(key.as_str(), "allow_users" | "allow_servers") && commands::is_incremental_list(value) {
@@ -719,7 +737,7 @@ impl Engine {
             }
         }
         let nick_before = self.policy(room).nick;
-        self.apply_layer(room, layer)?;
+        self.apply_layer(room, &before, layer)?;
         if pairs.iter().any(|(k, _)| k == "enabled") {
             self.cancel_toggle(room)?;
         }
@@ -847,10 +865,11 @@ impl Engine {
     }
 
     fn cmd_unset(&mut self, actor: &UserId, room: &RoomId, key: &str) -> Result<Reply, String> {
-        let mut layer = self.stored_layer(room)?;
+        let before = self.stored_layer(room)?;
+        let mut layer = before.clone();
         commands::unset(&mut layer, key)?;
         let nick_before = self.policy(room).nick;
-        self.apply_layer(room, layer)?;
+        self.apply_layer(room, &before, layer)?;
         if key == "enabled" {
             self.cancel_toggle(room)?;
         }
@@ -864,26 +883,27 @@ impl Engine {
     /// Turn checks in a room on or off now. Turning off works whatever else is stored; so
     /// does a timed `reversal`, so an invalid stored layer cannot keep the room off.
     pub(super) fn set_enabled(&mut self, room: &RoomId, on: bool, reversal: bool) -> Result<(), String> {
-        let mut layer = self.stored_layer(room)?;
+        let before = self.stored_layer(room)?;
+        let mut layer = before.clone();
         layer.enabled = self.enabled_override(room, on, reversal);
         if (!on || reversal) && self.cfg.policy_for(room, Some(&layer)).validate().is_err() {
             // Save every key, apply only this one.
-            self.try_write(|s| s.set_overrides(room, &layer)).ok_or(SAVE_FAILED)?;
+            self.save_layer(room, &before, &layer)?;
             let only = PolicyLayer { enabled: layer.enabled, ..PolicyLayer::default() };
             let policy = self.cfg.policy_for(room, Some(&only));
             self.set_conf(room, RoomConf { policy, overrides: Some(only) });
             Ok(())
         } else {
-            self.apply_layer(room, layer)
+            self.apply_layer(room, &before, layer)
         }
     }
 
     /// Store `enabled` for a room that is not watched now, for when it returns.
     pub(super) fn store_enabled(&mut self, room: &RoomId, on: bool) -> Result<(), String> {
-        let mut layer = self.stored_layer(room)?;
+        let before = self.stored_layer(room)?;
+        let mut layer = before.clone();
         layer.enabled = self.enabled_override(room, on, true);
-        self.try_write(|s| s.set_overrides(room, &layer)).ok_or(SAVE_FAILED)?;
-        Ok(())
+        self.save_layer(room, &before, &layer)
     }
 
     /// The stored `enabled` for turning a room `on`: a timed reversal back to the file's value
@@ -925,16 +945,12 @@ impl Engine {
     /// Delete the stored `enabled` of `room` (other stored keys stay, valid or not), so the
     /// file's value applies again. Returns the layer left.
     pub(super) fn clear_stored_enabled(&mut self, room: &RoomId) -> Result<Option<PolicyLayer>, String> {
-        let mut layer = self.stored_layer(room)?;
-        if layer.enabled.take().is_none() {
-            return Ok((layer != PolicyLayer::default()).then_some(layer));
+        let before = self.stored_layer(room)?;
+        let mut layer = before.clone();
+        if layer.enabled.take().is_some() {
+            self.save_layer(room, &before, &layer)?;
         }
-        if layer == PolicyLayer::default() {
-            self.try_write(|s| s.remove_overrides(room)).ok_or(SAVE_FAILED)?;
-            return Ok(None);
-        }
-        self.try_write(|s| s.set_overrides(room, &layer)).ok_or(SAVE_FAILED)?;
-        Ok(Some(layer))
+        Ok((layer != PolicyLayer::default()).then_some(layer))
     }
 
     /// Drop a timed `enable`/`disable` of `room`: a setting change replaces it.
@@ -954,8 +970,10 @@ impl Engine {
     }
 
     fn cmd_reset_room(&mut self, actor: &UserId, room: &RoomId) -> Result<Reply, String> {
+        // Read first: a read error must not cancel the timer.
+        let before = self.stored_layer(room)?;
         self.cancel_toggle(room)?;
-        self.write_cmd(|s| s.remove_overrides(room))?;
+        self.save_layer(room, &before, &PolicyLayer::default())?;
         let nick_before = self.policy(room).nick;
         let policy = self.cfg.policy_for(room, None);
         self.set_conf(room, RoomConf { policy, overrides: None });
@@ -1005,6 +1023,92 @@ impl Engine {
             }
         }
         Ok(Reply::preformatted(lines.join("\n")))
+    }
+
+    fn cmd_report(
+        &mut self,
+        actor: &UserId,
+        all: bool,
+        days: Option<u32>,
+        target: Option<&RoomId>,
+    ) -> Result<Reply, String> {
+        if all || target.is_none() {
+            self.admin_only(actor, "view global stats")?;
+        }
+        let room_target = if all { None } else { target };
+        let days = days.unwrap_or(config::DEFAULT_REPORT_DAYS);
+        let now = now_ms();
+        let end_day = now.div_euclid(DAY_MS);
+        // Windows up to COMPARE_MAX_DAYS also load the period before, for the comparison line.
+        let span = if i64::from(days) <= super::html_report::COMPARE_MAX_DAYS { 2 } else { 1 };
+        let since_day = end_day - span * i64::from(days) + 1;
+        let room_ids: Vec<OwnedRoomId> = match room_target {
+            Some(room) => vec![room.to_owned()],
+            None => self.watched_rooms().into_iter().cloned().collect(),
+        };
+
+        // `kicks` outlasts the counts of an upgraded database: skip kicks from before them.
+        let start_day = end_day - i64::from(days) + 1;
+        let repeats_since = |first: Option<i64>| first.map_or(i64::MAX, |d| d.max(start_day).saturating_mul(DAY_MS));
+        let mut rooms = Vec::with_capacity(room_ids.len());
+        let mut data_start: Option<i64> = None;
+        for room_id in &room_ids {
+            // One query per watched room: rows of unwatched rooms are never loaded.
+            let rows = self.read_cmd(self.store.daily_stats(room_id, since_day, end_day))?;
+            let mut daily = std::collections::BTreeMap::<i64, super::html_report::DayCounts>::new();
+            for row in rows {
+                daily.entry(row.day).or_default().add(&row.kind, row.count);
+            }
+            let hours = self.read_cmd(self.store.join_hours(room_id, now - DAY_MS * 30))?;
+            // A day after today was counted while the clock was ahead; the report would say "Counts start" then.
+            let first = self.read_cmd(self.store.first_stat_day(room_id))?.filter(|d| *d <= end_day);
+            let repeats = self.read_cmd(self.store.repeat_kicks(&[room_id], repeats_since(first)))?;
+            data_start = data_start.into_iter().chain(first).min();
+            self.refresh_room_label(room_id);
+            let policy = self.policy(room_id);
+            let short_name = self.cfg.room(room_id).and_then(|c| c.name.clone());
+            let label = self.label(room_id).map(|l| one_line(l, MAX_ROOM_TEXT)).filter(|l| !l.is_empty());
+            rooms.push(super::html_report::RoomReport {
+                room_id: room_id.to_string(),
+                label,
+                short_name,
+                enabled: policy.enabled,
+                dry_run: self.cfg.dry(&policy),
+                mode: policy.mode.as_str().to_owned(),
+                timeout: Human(policy.timeout).to_string(),
+                pending: self.pending_count(Some(room_id)),
+                daily,
+                first,
+                hours,
+                repeats,
+            });
+        }
+
+        // A person removed in two rooms counts once in the report-wide figure.
+        let all: Vec<&RoomId> = room_ids.iter().map(|r| &**r).collect();
+        let repeats = self.read_cmd(self.store.repeat_kicks(&all, repeats_since(data_start)))?;
+        let scope_title = match room_target {
+            Some(r) => one_line(&self.room_display(r), MAX_ROOM_TEXT),
+            None => "All watched rooms".to_owned(),
+        };
+        let slug = room_target.map(|r| {
+            self.cfg.room(r).and_then(|c| c.name.as_deref()).or_else(|| self.label(r)).unwrap_or_else(|| r.as_str())
+        });
+        let filename = super::html_report::filename(end_day, slug);
+        let html = super::html_report::render(&super::html_report::ReportSpec {
+            generated_at_ms: now,
+            end_day,
+            days,
+            scope_title,
+            rooms,
+            data_start,
+            repeats,
+        });
+        let bytes = html.into_bytes();
+        if bytes.len() > crate::actions::MAX_ATTACHMENT_BYTES {
+            return Err("report is too large to upload; try a shorter window or a single room".to_owned());
+        }
+        Ok(Reply::attachment(filename, mime::TEXT_HTML_UTF_8, bytes))
     }
 
     /// `rooms`: the bot, then one block per watched room (`only` limits it to one room, and
@@ -1170,10 +1274,27 @@ impl Engine {
         }
     }
 
-    pub(super) fn apply_layer(&mut self, room: &RoomId, layer: PolicyLayer) -> Result<(), String> {
+    /// Save `layer`; a change of the room's settings from `before`, the layer as stored,
+    /// records a `settings_changed` stat (storing a value equal to the file's is no change).
+    fn save_layer(&mut self, room: &RoomId, before: &PolicyLayer, layer: &PolicyLayer) -> Result<(), String> {
+        let changed = self.cfg.policy_for(room, Some(before)) != self.cfg.policy_for(room, Some(layer));
+        self.try_write(|s| {
+            s.set_overrides(room, layer)?;
+            if changed { s.record_stat(now_ms(), room, "settings_changed") } else { Ok(()) }
+        })
+        .ok_or(SAVE_FAILED)?;
+        Ok(())
+    }
+
+    pub(super) fn apply_layer(
+        &mut self,
+        room: &RoomId,
+        before: &PolicyLayer,
+        layer: PolicyLayer,
+    ) -> Result<(), String> {
         let policy = self.cfg.policy_for(room, Some(&layer));
         policy.validate()?;
-        self.try_write(|s| s.set_overrides(room, &layer)).ok_or(SAVE_FAILED)?;
+        self.save_layer(room, before, &layer)?;
         let overrides = (layer != PolicyLayer::default()).then_some(layer);
         self.set_conf(room, RoomConf { policy, overrides });
         Ok(())
@@ -1275,7 +1396,12 @@ impl Engine {
 fn takes_room(cmd: &Cmd) -> bool {
     !matches!(
         cmd,
-        Cmd::Help | Cmd::Version | Cmd::RoomList { .. } | Cmd::Stats { all: true } | Cmd::Config { bot: true }
+        Cmd::Help
+            | Cmd::Version
+            | Cmd::RoomList { .. }
+            | Cmd::Stats { all: true }
+            | Cmd::Report { all: true, .. }
+            | Cmd::Config { bot: true }
     ) && !is_global(cmd)
 }
 
@@ -1284,6 +1410,7 @@ fn is_global(cmd: &Cmd) -> bool {
     matches!(
         cmd,
         Cmd::Stats { all: true }
+            | Cmd::Report { all: true, .. }
             | Cmd::RoomList { .. }
             | Cmd::Config { bot: true }
             | Cmd::Watch { .. }

@@ -123,7 +123,8 @@ struct Answers {
     user: OwnedUserId,
     admins: Vec<OwnedUserId>,
     rooms: Vec<SetupRoom>,
-    /// Written as `dry_run = true` in each `[[room]]`, so a room's `dryrun off` wins.
+    /// Written as `dry_run = true` in `[defaults]`, so rooms added later with `watch` start in
+    /// dry run too; a room's `dryrun <room> off` wins over it.
     dry_run: bool,
     log_room: Option<OwnedRoomId>,
     check: Check,
@@ -185,6 +186,9 @@ fn render(a: &Answers) -> String {
         }
         Check::Code => t.push_str("mode = \"code\"\nmax_attempts = 3\n"),
     }
+    if a.dry_run {
+        t.push_str("# Only log what would happen; `dryrun <room> off` in Matrix starts kicking in that room.\ndry_run = true\n");
+    }
     if a.check_invited {
         t.push_str("# Check joiners even when a moderator invited them (needed in invite-only rooms).\nexempt_invited = false\n");
     }
@@ -192,9 +196,6 @@ fn render(a: &Answers) -> String {
         let _ = write!(t, "\n[[room]]\nid = {}\n", quote(r.id.as_str()));
         if let Some(name) = &r.name {
             let _ = writeln!(t, "name = {}", quote(name));
-        }
-        if a.dry_run {
-            t.push_str("# Only log what would happen; `dryrun off` in Matrix starts kicking.\ndry_run = true\n");
         }
     }
     t
@@ -212,7 +213,10 @@ fn next_steps(a: &Answers) -> String {
     };
     let (step2, cmds) = match a.rooms.as_slice() {
         [] => {
-            let cmds = format!("  {p} help\n  {p} watch #room:example.org    start watching a room\n");
+            let mut cmds = format!("  {p} help\n  {p} watch #room:example.org    start watching a room\n");
+            if a.dry_run {
+                let _ = writeln!(cmds, "  {p} dryrun <room> off     start removing people");
+            }
             let step2 = format!(
                 "  2. From {}, add a room with `{p} watch` or `[[room]]` in config.toml,\n     \
                  invite {} and make it a moderator\n     \
@@ -485,7 +489,7 @@ async fn ask_answers<R: BufRead, W: Write>(
         log_room,
         check,
         check_invited,
-        state_dir: (std::env::var_os("STATE_DIRECTORY").is_none() && state != Path::new("data"))
+        state_dir: (std::env::var_os("STATE_DIRECTORY").is_none() && state != config::default_state_dir())
             .then(|| std::path::absolute(state).unwrap_or_else(|_| state.to_path_buf())),
     })
 }
@@ -505,7 +509,7 @@ fn write_config<R: BufRead, W: Write>(path: &Path, a: &Answers, io: &mut Io<R, W
 pub async fn run<R: BufRead, W: Write>(config_path: &Path, io: &mut Io<R, W>) -> anyhow::Result<()> {
     io.say("matrix-hallpass setup\n")?;
     #[cfg(unix)]
-    if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self")?) == 0 {
+    if std::fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0) {
         io.say(
             "Warning: running setup as root writes 0600 root-owned files; \
              if using systemd DynamicUser=yes, run setup as a regular user or use the StateDirectory path.",
@@ -527,7 +531,7 @@ pub async fn run<R: BufRead, W: Write>(config_path: &Path, io: &mut Io<R, W>) ->
     let _lock = secrets::lock_state(&state)?;
     let paths = Paths::new(&state);
     io.say(&format!("State directory: {}", state.display()))?;
-    if std::env::var_os("STATE_DIRECTORY").is_none() && state == Path::new("data") {
+    if std::env::var_os("STATE_DIRECTORY").is_none() && state == config::default_state_dir() {
         io.say(
             "Note: state_dir is relative (./data). Start the bot from the same working directory, \
              or set [bot] state_dir to an absolute path in config.toml.",
@@ -738,21 +742,25 @@ mod tests {
         assert!(cfg.matrix.allow_insecure_http, "a plain http server accepted in setup stays usable");
     }
 
-    /// Dry run goes in each `[[room]]`, where `dryrun off` in Matrix can override it.
+    /// Dry run goes in `[defaults]`: rooms added later by `watch` start in it, and a room's
+    /// `dryrun <room> off` still overrides it.
     #[test]
-    fn dry_run_is_written_per_room() {
+    fn dry_run_is_a_default() {
         let a = Answers { dry_run: true, ..answers() };
         let text = render_checked(&a).unwrap();
+        assert_eq!(text.matches("dry_run").count(), 1, "{text}");
         let cfg: Config = toml::from_str(&text).unwrap();
         assert!(!cfg.bot.dry_run);
-        for r in &a.rooms {
-            let p = cfg.policy_for(&r.id, None);
-            assert!(cfg.dry(&p), "{}", r.id);
+        let later: OwnedRoomId = "!new:example.org".try_into().unwrap();
+        for id in a.rooms.iter().map(|r| &r.id).chain([&later]) {
+            assert!(cfg.dry(&cfg.policy_for(id, None)), "{id}");
             let off = config::PolicyLayer { dry_run: Some(false), ..Default::default() };
-            assert!(!cfg.dry(&cfg.policy_for(&r.id, Some(&off))));
+            assert!(!cfg.dry(&cfg.policy_for(id, Some(&off))));
         }
-        let text = render_checked(&answers()).unwrap();
-        assert!(!text.contains("dry_run"));
+        let none = Answers { dry_run: false, ..answers() };
+        assert!(!render_checked(&none).unwrap().contains("dry_run"));
+        let no_rooms = Answers { dry_run: true, rooms: vec![], ..answers() };
+        assert!(render_checked(&no_rooms).unwrap().contains("dry_run = true"));
     }
 
     #[test]
@@ -785,6 +793,11 @@ mod tests {
         let no_log = next_steps(&Answers { rooms: vec![], log_room: None, ..answers() });
         assert!(no_log.contains("in a DM with the bot"), "{no_log}");
         assert!(no_log.contains(".hallpass watch #room:example.org"), "{no_log}");
+
+        for dry_run in [true, false] {
+            let steps = next_steps(&Answers { rooms: vec![], dry_run, ..answers() });
+            assert_eq!(steps.contains(".hallpass dryrun <room> off"), dry_run, "{steps}");
+        }
     }
 
     #[test]

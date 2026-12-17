@@ -34,9 +34,22 @@ const MIGRATIONS: &[&str] = &[
     // covers that query (and the one without a time).
     "DROP INDEX stats_by_room;
      CREATE INDEX stats_by_room_time ON stats_events(room_id, ts, kind);",
+    // 7 -> 8: daily stats rollup table for long-term over-time reports, backfilled from `stats_events`.
+    "CREATE TABLE stats_daily(
+         day INTEGER NOT NULL,
+         room_id TEXT NOT NULL,
+         kind TEXT NOT NULL,
+         count INTEGER NOT NULL,
+         PRIMARY KEY (room_id, day, kind)
+     ) WITHOUT ROWID;
+     INSERT INTO stats_daily(day, room_id, kind, count)
+         SELECT ts / 86400000, room_id, kind, COUNT(*)
+         FROM stats_events
+         WHERE typeof(ts) = 'integer' AND ts >= 0
+         GROUP BY ts / 86400000, room_id, kind;",
 ];
 /// The newest schema this build reads.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// A joiner who has not yet passed.
 #[derive(Clone, Debug, PartialEq)]
@@ -655,6 +668,19 @@ impl Store {
         )?)
     }
 
+    /// People removed since `since` in any of `rooms`, counted once across them: `[exactly 2, 3 or more]`.
+    pub fn repeat_kicks(&self, rooms: &[&RoomId], since: i64) -> Result<[u64; 2]> {
+        let marks = (2..rooms.len() + 2).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT COALESCE(SUM(n = 2), 0), COALESCE(SUM(n >= 3), 0) FROM
+             (SELECT COUNT(*) AS n FROM kicks WHERE ts >= ?1 AND room_id IN ({marks}) GROUP BY user_id)"
+        );
+        let ids: Vec<&str> = rooms.iter().map(|r| r.as_str()).collect();
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&since];
+        args.extend(ids.iter().map(|r| r as &dyn rusqlite::ToSql));
+        Ok(self.conn.query_row(&sql, args.as_slice(), |r| Ok([r.get(0)?, r.get(1)?]))?)
+    }
+
     pub fn prune_kicks(&self, before: i64) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM kicks WHERE ts < ?1", [before])?)
     }
@@ -665,6 +691,10 @@ impl Store {
 
     pub fn prune_stats(&self, before: i64) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM stats_events WHERE ts < ?1", [before])?)
+    }
+
+    pub fn prune_daily_stats(&self, before_day: i64) -> Result<usize> {
+        Ok(self.conn.execute("DELETE FROM stats_daily WHERE day < ?1 AND kind != 'watched'", [before_day])?)
     }
 
     pub fn overrides(&self, room: &RoomId) -> Result<Option<PolicyLayer>> {
@@ -690,15 +720,19 @@ impl Store {
         Ok(())
     }
 
-    pub fn remove_overrides(&self, room: &RoomId) -> Result<()> {
-        self.set_overrides(room, &PolicyLayer::default())
-    }
-
+    /// Callers run inside the batch transaction, which rolls back both inserts on an error.
     pub fn record_stat(&self, ts: i64, room: &RoomId, kind: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO stats_events(ts, room_id, kind) VALUES (?1, ?2, ?3)",
             params![ts, room.as_str(), kind],
         )?;
+        if ts >= 0 {
+            self.conn.execute(
+                "INSERT INTO stats_daily(day, room_id, kind, count) VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT(room_id, day, kind) DO UPDATE SET count = count + 1",
+                params![ts.div_euclid(86_400_000), room.as_str(), kind],
+            )?;
+        }
         Ok(())
     }
 
@@ -794,6 +828,60 @@ impl Store {
         let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
+
+    /// Joins since `since` (ms) per UTC weekday and hour: 168 counts, Monday 00:00 first.
+    pub fn join_hours(&self, room: &RoomId, since: i64) -> Result<Vec<u64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ((ts / 86400000) + 3) % 7 * 24 + (ts % 86400000) / 3600000, COUNT(*) FROM stats_events
+             WHERE room_id = ?1 AND ts >= ?2 AND typeof(ts) = 'integer' AND kind = 'challenged' GROUP BY 1",
+        )?;
+        let mut hours = vec![0u64; 168];
+        let rows =
+            stmt.query_map(params![room.as_str(), since.max(0)], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?)))?;
+        for row in rows {
+            let (slot, n) = row?;
+            if let Some(h) = usize::try_from(slot).ok().and_then(|i| hours.get_mut(i)) {
+                *h = n;
+            }
+        }
+        Ok(hours)
+    }
+
+    /// Note once when counting began: on `day`, or at the room's earliest count if that is older.
+    /// The row outlives pruning, so a later event is not read as the start of the data.
+    pub fn mark_watched(&self, room: &RoomId, day: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO stats_daily(day, room_id, kind, count)
+             SELECT MIN(?1, COALESCE((SELECT MIN(day) FROM stats_daily WHERE room_id = ?2), ?1)), ?2, 'watched', 0
+             WHERE NOT EXISTS (SELECT 1 FROM stats_daily WHERE room_id = ?2 AND kind = 'watched' AND day <= ?1)",
+            params![day, room.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// The first UTC day with any rolled-up count for the room, or its `mark_watched` day.
+    pub fn first_stat_day(&self, room: &RoomId) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MIN(day) FROM stats_daily WHERE room_id = ?1", [room.as_str()], |r| r.get(0))?)
+    }
+
+    /// One room's daily rolled-up stat counts in `since_day..=end_day` (UTC day numbers).
+    pub fn daily_stats(&self, room: &RoomId, since_day: i64, end_day: i64) -> Result<Vec<DailyStatRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT day, kind, count FROM stats_daily WHERE room_id = ?1 AND day >= ?2 AND day <= ?3 ORDER BY day, kind",
+        )?;
+        let rows = stmt.query_map(params![room.as_str(), since_day, end_day], |r| {
+            Ok(DailyStatRow { day: r.get(0)?, kind: r.get(1)?, count: r.get(2)? })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+}
+
+/// One row from `stats_daily`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DailyStatRow {
+    pub day: i64,
+    pub kind: String,
+    pub count: u64,
 }
 
 #[cfg(test)]
@@ -937,6 +1025,73 @@ mod tests {
     }
 
     #[test]
+    fn repeat_kicks_counts_people_removed_more_than_once() {
+        let s = Store::memory().unwrap();
+        let r: OwnedRoomId = "!r:x".try_into().unwrap();
+        let other: OwnedRoomId = "!o:x".try_into().unwrap();
+        let (ann, bob, cat): (OwnedUserId, OwnedUserId, OwnedUserId) =
+            ("@a:x".try_into().unwrap(), "@b:x".try_into().unwrap(), "@c:x".try_into().unwrap());
+        assert_eq!(s.repeat_kicks(&[&r], 0).unwrap(), [0, 0]);
+        assert_eq!(s.repeat_kicks(&[], 0).unwrap(), [0, 0]);
+        for (user, ts) in [(&ann, 10), (&ann, 20), (&bob, 10), (&bob, 20), (&bob, 30), (&cat, 10), (&cat, 1)] {
+            s.record_kick(&r, user, ts).unwrap();
+        }
+        s.record_kick(&other, &ann, 30).unwrap();
+        assert_eq!(s.repeat_kicks(&[&r], 5).unwrap(), [1, 1], "@c:x has one kick since 5");
+        assert_eq!(s.repeat_kicks(&[&r], 0).unwrap(), [2, 1]);
+        // Across both rooms @a:x has 3 removals: one person, 3 or more (per room: 2 and 1).
+        assert_eq!(s.repeat_kicks(&[&r, &other], 5).unwrap(), [0, 2]);
+    }
+
+    #[test]
+    fn first_stat_day_is_the_earliest_rolled_up_day() {
+        let s = Store::memory().unwrap();
+        let r: OwnedRoomId = "!r:x".try_into().unwrap();
+        let other: OwnedRoomId = "!o:x".try_into().unwrap();
+        assert_eq!(s.first_stat_day(&r).unwrap(), None);
+        s.record_stat(5 * 86_400_000 + 1, &r, "passed").unwrap();
+        s.record_stat(3 * 86_400_000, &r, "challenged").unwrap();
+        s.record_stat(86_400_000, &other, "challenged").unwrap();
+        assert_eq!(s.first_stat_day(&r).unwrap(), Some(3));
+    }
+
+    #[test]
+    fn mark_watched_sets_the_first_day_once_and_survives_pruning() {
+        let s = Store::memory().unwrap();
+        let quiet: OwnedRoomId = "!q:x".try_into().unwrap();
+        let busy: OwnedRoomId = "!b:x".try_into().unwrap();
+        s.record_stat(3 * 86_400_000, &busy, "challenged").unwrap();
+        // Counted while the clock was ahead: no start for the days before it.
+        s.record_stat(90 * 86_400_000, &quiet, "challenged").unwrap();
+        for day in [5, 6] {
+            s.mark_watched(&quiet, day).unwrap();
+            s.mark_watched(&busy, day).unwrap();
+        }
+        let watched = |r| s.daily_stats(r, 0, 80).unwrap().into_iter().filter(|d| d.kind == "watched").count();
+        assert_eq!((watched(&quiet), watched(&busy)), (1, 1));
+        assert_eq!(s.prune_daily_stats(50).unwrap(), 1, "only the count of day 3");
+        assert_eq!(s.first_stat_day(&quiet).unwrap(), Some(5));
+        assert_eq!(s.first_stat_day(&busy).unwrap(), Some(3), "outlives the pruned count");
+    }
+
+    #[test]
+    fn join_hours_buckets_by_utc_weekday_and_hour() {
+        let s = Store::memory().unwrap();
+        let r: OwnedRoomId = "!r:x".try_into().unwrap();
+        // Day 20_801 (2026-12-14) is a Monday; 18:30 UTC is slot 18.
+        let monday = 20_801 * 86_400_000;
+        s.record_stat(monday + 18 * 3_600_000 + 1_800_000, &r, "challenged").unwrap();
+        s.record_stat(monday + 18 * 3_600_000 + 1_900_000, &r, "challenged").unwrap();
+        s.record_stat(monday + 6 * 86_400_000 + 23 * 3_600_000, &r, "challenged").unwrap();
+        s.record_stat(monday + 1000, &r, "passed").unwrap();
+        s.record_stat(monday - 86_400_000, &r, "challenged").unwrap();
+        // A stray non-integer ts must not fail the whole query.
+        s.exec(&format!("INSERT INTO stats_events(ts, room_id, kind) VALUES ({}.5, '!r:x', 'challenged')", monday + 5));
+        let h = s.join_hours(&r, monday).unwrap();
+        assert_eq!((h.len(), h[18], h[6 * 24 + 23], h.iter().sum::<u64>()), (168, 2, 1, 3));
+    }
+
+    #[test]
     fn stats_since_counts_only_recent_events() {
         let s = Store::memory().unwrap();
         let r: OwnedRoomId = "!room:example.org".try_into().unwrap();
@@ -996,7 +1151,7 @@ mod tests {
         let r: OwnedRoomId = "!r:example.org".try_into().unwrap();
         let s = Store::open(path).unwrap();
         s.record_stat(1000, &r, "passed").unwrap();
-        s.exec("DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 6;");
+        s.exec("DROP TABLE stats_daily; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 6;");
     }
 
     fn backup_path(path: &Path) -> String {
@@ -1144,7 +1299,7 @@ mod tests {
         {
             let s = Store::open(&path).unwrap();
             s.record_stat(1000, &r, "passed").unwrap();
-            s.exec("DROP TABLE watched; DROP TABLE room_names; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 3;");
+            s.exec("DROP TABLE stats_daily; DROP TABLE watched; DROP TABLE room_names; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 3;");
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(version(&s), SCHEMA_VERSION);
@@ -1176,7 +1331,7 @@ mod tests {
         {
             let s = Store::open(&path).unwrap();
             s.add_watched(&r, Some("main"), &by, 1).unwrap();
-            s.exec("DROP TABLE room_names; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 4;");
+            s.exec("DROP TABLE stats_daily; DROP TABLE room_names; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 4;");
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(version(&s), SCHEMA_VERSION);
@@ -1284,5 +1439,79 @@ mod tests {
             let shown = err.to_string();
             assert!(shown.contains(&path.display().to_string()) && shown.contains("delete it"), "{shown}");
         }
+    }
+
+    #[test]
+    fn v7_database_backfills_stats_daily() {
+        let dir = TempDir::new("schema-7");
+        let path = dir.db();
+        let r1: OwnedRoomId = "!r1:example.org".try_into().unwrap();
+        let r2: OwnedRoomId = "!r2:example.org".try_into().unwrap();
+        {
+            let s = Store::open(&path).unwrap();
+            s.record_stat(86_400_000 * 10 + 1000, &r1, "passed").unwrap();
+            s.record_stat(86_400_000 * 10 + 2000, &r1, "passed").unwrap();
+            s.record_stat(86_400_000 * 11 + 500, &r2, "kicked").unwrap();
+            s.exec("INSERT INTO stats_events(ts, room_id, kind) VALUES ('bad', '!r1:example.org', 'passed');");
+            s.exec("DROP TABLE stats_daily; PRAGMA user_version = 7;");
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(version(&s), SCHEMA_VERSION);
+        assert_eq!(
+            s.daily_stats(&r1, 0, i64::MAX).unwrap(),
+            vec![DailyStatRow { day: 10, kind: "passed".into(), count: 2 }]
+        );
+        assert_eq!(
+            s.daily_stats(&r2, 0, i64::MAX).unwrap(),
+            vec![DailyStatRow { day: 11, kind: "kicked".into(), count: 1 }]
+        );
+    }
+
+    #[test]
+    fn record_stat_updates_daily_stats_and_prunes_by_day() {
+        let s = Store::memory().unwrap();
+        let r1: OwnedRoomId = "!r1:example.org".try_into().unwrap();
+        let r2: OwnedRoomId = "!r2:example.org".try_into().unwrap();
+        s.record_stat(86_400_000 * 5 + 100, &r1, "passed").unwrap();
+        s.record_stat(86_400_000 * 5 + 200, &r1, "passed").unwrap();
+        s.record_stat(86_400_000 * 6 + 300, &r1, "kicked").unwrap();
+        s.record_stat(86_400_000 * 7 + 400, &r2, "banned").unwrap();
+
+        let one = s.daily_stats(&r1, 6, i64::MAX).unwrap();
+        assert_eq!(one, vec![DailyStatRow { day: 6, kind: "kicked".into(), count: 1 }]);
+
+        assert_eq!(s.prune_daily_stats(6).unwrap(), 1);
+        let days = |r| s.daily_stats(r, 0, i64::MAX).unwrap().into_iter().map(|d| d.day).collect::<Vec<_>>();
+        assert_eq!(days(&r1), vec![6]);
+        assert_eq!(days(&r2), vec![7]);
+    }
+
+    #[test]
+    fn daily_stats_excludes_future_days() {
+        let s = Store::memory().unwrap();
+        let r1: OwnedRoomId = "!r1:example.org".try_into().unwrap();
+        s.record_stat(86_400_000 * 5 + 100, &r1, "passed").unwrap();
+        s.record_stat(86_400_000 * 6 + 100, &r1, "kicked").unwrap();
+        s.record_stat(86_400_000 * 7 + 100, &r1, "banned").unwrap();
+        let rows = s.daily_stats(&r1, 5, 6).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                DailyStatRow { day: 5, kind: "passed".into(), count: 1 },
+                DailyStatRow { day: 6, kind: "kicked".into(), count: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn record_stat_rolls_back_with_outer_transaction() {
+        let s = Store::memory().unwrap();
+        let r1: OwnedRoomId = "!r1:example.org".try_into().unwrap();
+        s.begin().unwrap();
+        s.record_stat(86_400_000 * 5 + 100, &r1, "passed").unwrap();
+        s.rollback();
+        assert!(!s.in_tx());
+        assert!(s.stats(Some(&r1)).unwrap().is_empty());
+        assert!(s.daily_stats(&r1, 0, i64::MAX).unwrap().is_empty());
     }
 }

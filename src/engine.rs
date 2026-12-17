@@ -28,8 +28,16 @@ use crate::store::{Extra, Pending, RemoveState, Store};
 use crate::sync::{SyncHealth, Synced};
 
 mod exec;
+mod html_report;
 mod report;
 use crate::text;
+
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub filename: String,
+    pub content_type: mime::Mime,
+    pub data: Vec<u8>,
+}
 
 #[derive(Debug, Clone)]
 pub struct Reply {
@@ -37,15 +45,25 @@ pub struct Reply {
     pub html: Option<String>,
     /// Posted after this one, in order: a long answer split under `MAX_REPLY_BYTES`.
     pub more: Vec<Reply>,
+    pub attachment: Option<Attachment>,
 }
 
 impl Reply {
     pub fn plain(s: impl Into<String>) -> Self {
-        Reply { plain: s.into(), html: None, more: Vec::new() }
+        Reply { plain: s.into(), html: None, more: Vec::new(), attachment: None }
     }
 
     pub fn with_html(plain: impl Into<String>, html: impl Into<String>) -> Self {
-        Reply { plain: plain.into(), html: Some(html.into()), more: Vec::new() }
+        Reply { plain: plain.into(), html: Some(html.into()), more: Vec::new(), attachment: None }
+    }
+
+    pub fn attachment(filename: String, content_type: mime::Mime, data: Vec<u8>) -> Self {
+        Reply {
+            plain: String::new(),
+            html: None,
+            more: Vec::new(),
+            attachment: Some(Attachment { filename, content_type, data }),
+        }
     }
 
     /// Plain text that the HTML form shows monospaced.
@@ -314,6 +332,7 @@ enum Outgoing {
     Remove { join: JoinRef, ban: bool, counts: bool, reason: String, cancel: Arc<AtomicBool> },
     Moderate { room: OwnedRoomId, user: OwnedUserId, ban: bool, reason: String, reply_room: OwnedRoomId },
     Notice { room: OwnedRoomId, body: String, html: Option<String> },
+    Attachment { room: OwnedRoomId, filename: String, content_type: mime::Mime, data: Vec<u8> },
     Verify { join: JoinRef, utd: Vec<OwnedEventId>, scan: bool },
     ScanRoom { room: OwnedRoomId, id: u64, users: Vec<(OwnedUserId, OwnedEventId)> },
     Challenge { room: OwnedRoomId, body: String, html: Option<String>, users: Vec<Notified>, mention: bool },
@@ -1479,7 +1498,7 @@ impl Engine {
             |c: &Config, room: &RoomId| (c.room(room).and_then(|r| r.policy.enabled), c.policy_for(room, None).enabled);
         let edited: Vec<OwnedRoomId> =
             self.toggles.keys().filter(|r| file_enabled(&self.cfg, r) != file_enabled(&cfg, r)).cloned().collect();
-        self.cfg = Arc::new(cfg);
+        let old_cfg = std::mem::replace(&mut self.cfg, Arc::new(cfg));
         for room in &edited {
             // The toggle's stored `enabled` goes too, so the file's value applies; `confs`
             // was read before and holds the old layer.
@@ -1500,17 +1519,19 @@ impl Engine {
         self.bot_overrides = bot_overrides;
         self.file_bot = new_cfg.bot.clone();
         for (room, conf) in confs {
-            if conf.overrides.as_ref().is_some_and(|o| o != &PolicyLayer::default()) {
-                let file_only = self.cfg.policy_for(&room, None);
-                if conf.policy != file_only {
-                    self.audit_record(
-                        Level::Warn,
-                        "setting overridden",
-                        Some(&room),
-                        None,
-                        "stored command settings override values from the config file",
-                    );
-                }
+            // Only when this reload changed a file value that a stored setting overrides
+            // with a different one.
+            let file_only = self.cfg.policy_for(&room, None);
+            if let Some(o) = &conf.overrides
+                && conf.policy.hides_change(&old_cfg.policy_for(&room, None), &file_only, o)
+            {
+                self.audit_record(
+                    Level::Warn,
+                    "setting overridden",
+                    Some(&room),
+                    None,
+                    "stored command settings override values from the config file",
+                );
             }
             self.room_mut(&room).conf = Some(conf);
             self.refresh_missing(&room);
@@ -1847,6 +1868,11 @@ impl Engine {
         if pruned > 0 {
             tracing::info!(pruned, "pruned old stats records");
         }
+        let before_day = clock.div_euclid(DAY_MS) - config::DAILY_STATS_RETENTION_DAYS;
+        let pruned_daily = self.try_write(|s| s.prune_daily_stats(before_day)).unwrap_or(0);
+        if pruned_daily > 0 {
+            tracing::info!(pruned = pruned_daily, "pruned old daily stats records");
+        }
         // Rows of rooms that are not watched wait for the room to come back, for a while.
         let watched: HashSet<String> = self.watched_rooms().iter().map(ToString::to_string).collect();
         let rows = self.try_write(|s| s.prune_unwatched_pending(before, |r| watched.contains(r)));
@@ -1977,6 +2003,9 @@ impl Engine {
                 self.actions.moderate(room, user, ban, reason, reply_room);
             }
             Outgoing::Notice { room, body, html } => self.actions.notice_html(room, body, html),
+            Outgoing::Attachment { room, filename, content_type, data } => {
+                self.actions.send_attachment(room, filename, content_type, data);
+            }
             Outgoing::Verify { join, utd, scan } => self.actions.verify(join, utd, scan),
             Outgoing::ScanRoom { room, id, users } => self.actions.scan_room(room, id, users),
             Outgoing::Challenge { room, body, html, users, mention } => {
@@ -2054,6 +2083,11 @@ impl Engine {
             let replacement = self.replacement_of(room);
             self.on_tombstone(room, replacement.as_deref());
             return;
+        }
+        if self.is_watched(room) {
+            // Not before the last sync: with the clock behind, the row would date the room's counts too early.
+            let day = now_ms().max(self.clock_anchor).div_euclid(DAY_MS);
+            self.write(|s| s.mark_watched(room, day));
         }
         let joined =
             self.actions.client().and_then(|c| c.get_room(room)).is_some_and(|r| r.state() == SdkRoomState::Joined);
@@ -2286,6 +2320,8 @@ impl Engine {
         }
         if !replay {
             e.p.join_event_id = ev.event_id.clone();
+            // The pass time counts from this join, not from the one before the user left.
+            e.p.joined_at = policy::clamp_ts(ev.ts, self.last_sync_at, now);
             e.p.needs_verify |= ev.from_gap;
             self.scan_check |= ev.from_gap;
             // Work in flight belongs to the old join: its result is dropped by the join ID check.
@@ -3043,6 +3079,12 @@ impl Engine {
                 if captcha && policy.redact_replies {
                     e.p.extra.add_reply(m.event_id.clone());
                 }
+                // Timed by the message, so a replay or history scan does not add the bot's delay.
+                // A live message's skewed `origin_server_ts` is clamped as join times are.
+                let now = now_ms();
+                let ts = if source == Source::Live { policy::clamp_ts(m.ts, self.last_sync_at, now) } else { m.ts };
+                let dur = ts.clamp(e.p.joined_at, now.max(e.p.joined_at)) - e.p.joined_at;
+                self.write(|s| s.record_stat(now, &key.0, html_report::pass_time_kind(dur)));
                 self.finish(key, Resolution::Passed("answered".into()));
             }
         }

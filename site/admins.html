@@ -77,7 +77,7 @@ exempt_invited = false   # check joiners even when invited by a moderator</code>
 
 <h2>Testing with dry run</h2>
 <ol>
-  <li>Start with <code>dry_run = true</code> (the setup wizard enables this per room).</li>
+  <li>Start with <code>dry_run = true</code> (the setup wizard enables this in <code>[defaults]</code>).</li>
   <li>Watch <code>log_room</code> for <code>[Watching (dry run)]</code> and <code>[Would kick]</code> lines.</li>
   <li>Run <code>.hallpass preview [room] message</code> to inspect rendered notices before turning off dry-run.</li>
   <li>When ready, run <code>.hallpass dryrun [room] off</code>. Waiting joiners who never saw a notice receive a fresh full timeout and notice.</li>
@@ -95,7 +95,7 @@ exempt_invited = false   # check joiners even when invited by a moderator</code>
 <p>Full key reference: <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/configuration.org">docs/configuration.org</a>.</p>
 
 <footer>
-  matrix-hallpass 0.1.1-rc2 ·
+  matrix-hallpass 0.1.1-rc3 ·
   <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
 </footer>
 

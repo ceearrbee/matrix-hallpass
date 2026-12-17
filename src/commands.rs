@@ -36,6 +36,10 @@ pub enum Cmd {
     Stats {
         all: bool,
     },
+    Report {
+        all: bool,
+        days: Option<u32>,
+    },
     Pending,
     Pass(OwnedUserId),
     Kick(OwnedUserId),
@@ -176,6 +180,7 @@ People:
 
 Overview:
   {p} status [room] / stats [room|all] / config [room|bot]
+  {p} report [room|all] [days]    HTML stats report over time (default 30d, max 365d)
   {p} rooms [room|short]          watched rooms: name, link, settings, powers, pending (bot admins)
   {p} preview [room] [message|groupmsg|passmsg|kickmsg|fullmsg|banmsg]   a text as it would be posted
   {p} version                     version and build
@@ -192,7 +197,7 @@ Bot settings (bot admins; stored, they override the config file):
   {p} dryrun all [on|off|default] dry run in every room
 
 {room_note}
-Allowlists: `{p} set allow_users +@u:s` / `-@u:s` adds or removes without replacing the list (same for `allow_servers`).
+Allowlists: `{p} set allow_users +@u:s` / `-@u:s` adds or removes without replacing the list (same for `allow_servers`). The first one copies the file's list; `{p} unset allow_users` follows the file again.
 Setting names: {keys}
 
 matrix-hallpass {ver} ({rev}; AGPL-3.0-or-later). Source: {src}",
@@ -222,6 +227,7 @@ const VERBS: &[&str] = &[
     "help",
     "status",
     "stats",
+    "report",
     "pending",
     "pass",
     "kick",
@@ -269,10 +275,15 @@ pub fn setting_key(word: &str) -> Option<&'static str> {
     KEYS.iter().copied().find(|k| *k == w).or_else(|| ALIASES.iter().find(|(a, _)| *a == w).map(|(_, k)| *k))
 }
 
-/// Whether `word` is a command, setting, alias or keyword (room names may not be).
+/// Whether `word` is a command, setting, alias or keyword, or reads as a number or a time
+/// like `7d` (`report 7d`, `enable 1h` take those as arguments); room names may not be.
 pub fn is_reserved_word(word: &str) -> bool {
     let w = word.to_ascii_lowercase();
-    VERBS.contains(&w.as_str()) || KEYWORDS.contains(&w.as_str()) || setting_key(&w).is_some()
+    VERBS.contains(&w.as_str())
+        || KEYWORDS.contains(&w.as_str())
+        || setting_key(&w).is_some()
+        || w.parse::<u64>().is_ok()
+        || crate::duration::parse(&w).is_ok()
 }
 
 /// `mode count 3` and `mode phrase TEXT` set the mode and its value together.
@@ -288,24 +299,38 @@ fn set_pairs(key: &str, value: &str) -> Vec<(String, String)> {
     vec![(key.to_owned(), value.to_owned())]
 }
 
-/// Split on whitespace; `"double quotes"` group, `\"` escapes inside quotes.
+/// Split on whitespace; `"double quotes"` and `“curly quotes”` group, `\"` escapes inside quotes.
+/// A quote ends with its own closing mark; any other quote mark inside is text, except that a
+/// mismatched pair (`“text“`, `"text”`) ends on its last mark in the input.
+/// A curly mark opens a quote at the start of a word, so `Read “the rules”` loses its marks.
+/// `”text”` (Swedish, Finnish) groups too.
 fn tokenize(s: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut in_quotes = false;
+    let mut closing: Option<char> = None;
     let mut have = false;
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' | '\u{201c}' | '\u{201d}' => {
-                in_quotes = !in_quotes;
+            c if closing == Some(c) => closing = None,
+            c if closing.is_some_and(|e| c == if e == '"' { '\u{201d}' } else { '\u{201c}' })
+                && chars.as_str().trim().is_empty() =>
+            {
+                closing = None;
+            }
+            '"' if closing.is_none() => {
+                closing = Some('"');
                 have = true;
             }
-            '\\' if in_quotes => match chars.next() {
+            '\u{201c}' | '\u{201d}' if closing.is_none() && !have => {
+                closing = Some('\u{201d}');
+                have = true;
+            }
+            '\\' if closing.is_some() => match chars.next() {
                 Some(n) => cur.push(n),
                 None => return Err("dangling backslash".into()),
             },
-            c if c.is_whitespace() && !in_quotes => {
+            c if c.is_whitespace() && closing.is_none() => {
                 if have {
                     out.push(std::mem::take(&mut cur));
                     have = false;
@@ -317,7 +342,7 @@ fn tokenize(s: &str) -> Result<Vec<String>, String> {
             }
         }
     }
-    if in_quotes {
+    if closing.is_some() {
         return Err("unclosed quote".into());
     }
     if have {
@@ -341,6 +366,7 @@ fn parse_rest(rest: &str, prefix: &str, rooms: &[String]) -> Result<Parsed, Stri
         return Err("command too long".into());
     }
     let tokens = tokenize(rest)?;
+    let arg_count = tokens.len().saturating_sub(1);
     let mut it = tokens.into_iter().peekable();
     let verb = it.next().unwrap_or_else(|| "help".to_owned()).to_ascii_lowercase();
     // `watch`, `unwatch` and `rename` take a room as an argument, not a target; the bot
@@ -349,6 +375,7 @@ fn parse_rest(rest: &str, prefix: &str, rooms: &[String]) -> Result<Parsed, Stri
         _ if matches!(verb.as_str(), "watch" | "unwatch" | "rename" | "summary" | "maxpending" | "version") => None,
         // `dryrun all`: the global setting. `all` cannot be a room name.
         Some(t) if setting_key(&verb) == Some("dry_run") && t.eq_ignore_ascii_case("all") => None,
+        Some(t) if verb == "report" && arg_count == 1 && parse_report_days(t, true).is_ok() => None,
         Some(t) if t.starts_with('!') || t.starts_with('#') => Some(parse_room_ref(&it.next().unwrap_or_default())?),
         Some(t) if rooms.iter().any(|r| r.eq_ignore_ascii_case(t)) => {
             Some(RoomRef::Name(it.next().unwrap_or_default().to_ascii_lowercase()))
@@ -373,6 +400,15 @@ fn parse_rest(rest: &str, prefix: &str, rooms: &[String]) -> Result<Parsed, Stri
             [] => Cmd::Stats { all: false },
             [a] if a.eq_ignore_ascii_case("all") => Cmd::Stats { all: true },
             _ => return Err(format!("usage: {prefix} stats [room|all]")),
+        },
+        "report" => match args.as_slice() {
+            [] => Cmd::Report { all: false, days: None },
+            [a] if a.eq_ignore_ascii_case("all") && room.is_none() => Cmd::Report { all: true, days: None },
+            [a, d] if a.eq_ignore_ascii_case("all") && room.is_none() => {
+                Cmd::Report { all: true, days: Some(parse_report_days(d, true)?) }
+            }
+            [d] => Cmd::Report { all: false, days: Some(parse_report_days(d, room.is_some())?) },
+            _ => return Err(format!("usage: {prefix} report [room|all] [1d..{}d]", crate::config::MAX_REPORT_DAYS)),
         },
         "pending" => none(&args).map(|()| Cmd::Pending)?,
         "pass" => Cmd::Pass(user(&args)?),
@@ -528,6 +564,26 @@ fn toggle_duration(v: &str) -> Result<Duration, String> {
         return Err(format!("the time must be between 1m and {}", duration::Human(max)));
     }
     Ok(d)
+}
+
+/// Number of days for `report`, accepted as `30d` or `30` within `1..=MAX_REPORT_DAYS`.
+fn parse_report_days(v: &str, has_room: bool) -> Result<u32, String> {
+    let digits = v.strip_suffix(['d', 'D']).unwrap_or(v);
+    let invalid = || {
+        if has_room {
+            format!("`{v}` is not a valid report window (1d..{}d)", crate::config::MAX_REPORT_DAYS)
+        } else {
+            format!("`{v}` is not a watched room or report window (1d..{}d)", crate::config::MAX_REPORT_DAYS)
+        }
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let n: u32 = digits.parse().map_err(|_| invalid())?;
+    if n == 0 || n > crate::config::MAX_REPORT_DAYS {
+        return Err(format!("report window must be between 1d and {}d", crate::config::MAX_REPORT_DAYS));
+    }
+    Ok(n)
 }
 
 fn parse_duration(v: &str) -> Result<Duration, String> {
@@ -775,6 +831,34 @@ mod tests {
         assert_eq!(p.cmd, Cmd::Stats { all: false });
         assert_eq!(p.room, Some(RoomRef::Id("!r:x".try_into().unwrap())));
 
+        let p = parse(".hallpass report", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::Report { all: false, days: None }, None));
+
+        let p = parse(".hallpass report all", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::Report { all: true, days: None }, None));
+
+        let p = parse(".hallpass report all 365d", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::Report { all: true, days: Some(365) }, None));
+
+        let p = parse(".hallpass report lobby 90d", ".hallpass", &["lobby".into()]).unwrap().unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::Report { all: false, days: Some(90) }, Some(RoomRef::Name("lobby".into()))));
+
+        let p = parse(".hallpass report 7", ".hallpass", &[]).unwrap().unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::Report { all: false, days: Some(7) }, None));
+
+        assert!(parse(".hallpass report 0d", ".hallpass", &[]).unwrap().is_err());
+        assert!(parse(".hallpass report 400d", ".hallpass", &[]).unwrap().is_err());
+        assert!(parse(".hallpass report +7", ".hallpass", &[]).unwrap().is_err());
+        assert!(parse(".hallpass report +7d", ".hallpass", &[]).unwrap().is_err());
+        let p = parse(".hallpass report 7d", ".hallpass", &["7d".into()]).unwrap().unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::Report { all: false, days: Some(7) }, None));
+        let p = parse(".hallpass report 7d 30d", ".hallpass", &["7d".into()]).unwrap().unwrap();
+        assert_eq!((p.cmd, p.room), (Cmd::Report { all: false, days: Some(30) }, Some(RoomRef::Name("7d".into()))));
+        let room_then_all = parse(".hallpass report lobby all", ".hallpass", &["lobby".into()]).unwrap().unwrap_err();
+        assert!(room_then_all.contains("report window") && !room_then_all.contains("watched room"), "{room_then_all}");
+        let bad_room = parse(".hallpass report loby", ".hallpass", &["lobby".into()]).unwrap().unwrap_err();
+        assert!(bad_room.contains("watched room") && bad_room.contains("report window"), "{bad_room}");
+
         let p = parse(".hallpass ban @u:x", ".hallpass", &[]).unwrap().unwrap();
         assert_eq!(p.cmd, Cmd::Ban { user: "@u:x".try_into().unwrap() });
         assert_eq!(p.room, None);
@@ -1012,6 +1096,12 @@ mod tests {
             assert!(is_reserved_word(w), "{w} should be reserved");
         }
         assert!(!is_reserved_word("lobby"));
+        for w in ["7d", "30", "1h30m", "007", "90S"] {
+            assert!(is_reserved_word(w), "{w} reads as a number or a time");
+        }
+        for w in ["7days", "d7", "m", "room-7d"] {
+            assert!(!is_reserved_word(w), "{w}");
+        }
     }
 
     #[test]
@@ -1025,5 +1115,41 @@ mod tests {
         assert!(err.starts_with("usage: .hallpass stats "), "{err}");
         assert!(set(&mut crate::config::PolicyLayer::default(), "kick_reason", "").is_err());
         assert!(set(&mut crate::config::PolicyLayer::default(), "ban_reason", "").is_err());
+    }
+
+    #[test]
+    fn a_quote_ends_only_with_its_own_closing_mark() {
+        let rooms = [];
+        let msg = |body: &str| match parse(body, ".hallpass", &rooms).unwrap().unwrap().cmd {
+            Cmd::Set(v) => v[0].1.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            msg(".hallpass message \"Read \u{201c}the rules\u{201d} now\""),
+            "Read \u{201c}the rules\u{201d} now"
+        );
+        assert_eq!(msg(".hallpass message \u{201c}Say \"hi\" now\u{201d}"), "Say \"hi\" now");
+        assert_eq!(msg(".hallpass message a\u{201d}b"), "a\u{201d}b", "a stray closing mark is text");
+        assert_eq!(msg(".hallpass message \u{201d}Read the rules\u{201d}"), "Read the rules", "Swedish quotes");
+        assert!(parse(".hallpass message \u{201c}open\"", ".hallpass", &rooms).unwrap().is_err(), "unclosed");
+    }
+
+    #[test]
+    fn mismatched_quote_pairs_and_inner_curly_marks() {
+        let rooms = [];
+        let msg = |body: &str| match parse(body, ".hallpass", &rooms).unwrap().unwrap().cmd {
+            Cmd::Set(v) => v[0].1.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(msg(".hallpass message \u{201c}text\u{201c}"), "text");
+        assert_eq!(msg(".hallpass message \"text\u{201d}"), "text");
+        assert_eq!(msg(".hallpass set message \u{201c}two  words\u{201d}"), "two  words", "one token");
+        let rooms = ["lobby".to_owned()];
+        let body = ".hallpass message lobby \u{201c}Slow down\u{201d}";
+        match parse(body, ".hallpass", &rooms).unwrap().unwrap().cmd {
+            Cmd::Set(v) => assert_eq!(v[0].1, "Slow down", "after a room name"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(msg(".hallpass message a\u{201c}b c\u{201d}"), "a\u{201c}b c\u{201d}", "mid-word is text");
     }
 }

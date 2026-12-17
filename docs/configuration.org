@@ -5,7 +5,7 @@ The config is one TOML file. [[file:../config.example.toml][config.example.toml]
 
 - Check a file: ~matrix-hallpass --config FILE --check-config~.
 - Without ~--config~ the bot reads ~/etc/matrix-hallpass/config.toml~ if it exists, else ~config.toml~ in the state directory.
-- After an edit, send ~SIGHUP~ (~systemctl reload matrix-hallpass~, or ~systemctl --user reload matrix-hallpass~ for rootless Quadlet). The bot reloads the file without a restart. Reload failures and stored overrides that mask or conflict with the file are reported in ~log_room~.
+- After an edit, send ~SIGHUP~ (~systemctl reload matrix-hallpass~, or ~systemctl --user reload matrix-hallpass~ for rootless Quadlet). The bot reloads the file without a restart. Reload failures are reported in ~log_room~. So is a stored override that hides a value this reload changed, and one that is invalid with the file (it is ignored).
 
 * ~[matrix]~: the bot's account
 | key                     | default                                   | notes                                                                   |
@@ -48,7 +48,7 @@ See [[file:install.org][install.org]], section "Secrets", for file permissions.
 | ~level~  | ~"info"~   | a log filter such as ~info~ or ~warn,matrix_sdk=error~; ~--check-config~ rejects a bad one; ~RUST_LOG~ overrides it |
 
 * Room settings: ~[defaults]~ and ~[[room]]~
-~[defaults]~ applies to every room. Each ~[[room]]~ table needs an ~id~ (a room ID). It may have a ~name~ for commands: 1 to 32 characters of ~a-z~, ~0-9~, ~-~ and ~_~, and not a command, setting, or value keyword (~on~, ~off~, ~any~, ~code~, ~now~, ~default~, ~true~, ~false~, ~yes~, ~no~, ~1~, ~0~). It may change any key below.
+~[defaults]~ applies to every room. Each ~[[room]]~ table needs an ~id~ (a room ID). It may have a ~name~ for commands: 1 to 32 characters of ~a-z~, ~0-9~, ~-~ and ~_~, and not a command, setting, or value keyword (~on~, ~off~, ~any~, ~code~, ~now~, ~default~, ~true~, ~false~, ~yes~, ~no~, ~1~, ~0~), nor a number or a time such as ~7d~ or ~30~. A name that is now reserved is dropped with a warning and the room keeps working without it. It may change any key below.
 
 When the same setting is set in several places, the later one in this list wins:
 1. the built-in default
@@ -126,7 +126,7 @@ The bot sets its display name in each watched room it has joined to this value (
 - If the profile name or another client changes the bot's display name in the room, hallpass puts ~nick~ back within a minute (and logs ~[Warning] nick~ if it has to repeat the fix).
 
 * Fixed values
-These have no config key. They are constants in ~src/config.rs~.
+These have no config key. They are constants in ~src/config.rs~ and ~src/actions.rs~.
 - 2 minutes: the time left to someone whose deadline passed while the bot was down, or who rejoined after their deadline.
 - 1 hour: a join first seen more than this long after it happened is not checked.
 - 4: requests to the homeserver at the same time.
@@ -134,4 +134,7 @@ These have no config key. They are constants in ~src/config.rs~.
 - 5 seconds: how often the bot posts to the log room.
 - 1 minute: the least time between two live fixes of the bot's name in a room (~nick~).
 - 30 days: how long ~stats~ records are kept.
+- 365 days: how long the daily counts behind ~report~ are kept (counts per room, no user IDs).
+- 8 MiB: the largest ~report~ file the bot uploads; a longer window or more rooms than that needs a shorter window or one room.
+- 8: ~report~ uploads queued or running at once, shared by all rooms; another gets "try again shortly".
 - ~m.room.message~, ~m.sticker~ and (in ~any~ / ~count~ modes) events the bot cannot decrypt: the events that count as messages.

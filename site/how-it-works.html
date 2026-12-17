@@ -53,14 +53,14 @@
 <h2>Privacy &amp; retention</h2>
 <ul>
   <li>Message bodies are never written to stderr logs or <code>log_room</code>.</li>
-  <li><code>stats</code> and unwatched pending entries expire after 30 days.</li>
+  <li><code>stats</code> and unwatched pending entries expire after 30 days. The daily counts behind <code>report</code> (no user IDs) expire after 365 days.</li>
   <li><code>passed</code> and <code>exempt</code> user IDs are kept until removed with <code>.hallpass forget</code> or <code>.hallpass unexempt</code>.</li>
 </ul>
 
 <p>Full technical details and benchmarks: <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/how-it-works.org">docs/how-it-works.org</a>.</p>
 
 <footer>
-  matrix-hallpass 0.1.1-rc2 ·
+  matrix-hallpass 0.1.1-rc3 ·
   <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
 </footer>
 

@@ -11,6 +11,7 @@ import re
 import signal
 import sys
 import time
+import urllib.request
 
 # -I leaves the script's directory off sys.path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -215,6 +216,14 @@ timeout = "60s"
         enc_notices = bot_notices(admin, r_enc, bot)
         check("bot notices in the encrypted room are encrypted",
               bool(enc_notices) and all(e["type"] == "m.room.encrypted" for e in enc_notices))
+        # A report in an encrypted room goes up as an encrypted file: no plaintext m.file, no failure notice.
+        seen = {e["event_id"] for e in enc_notices}
+        admin.send(r_enc, ".hallpass report")
+        fresh = wait_for(lambda: [e for e in bot_notices(admin, r_enc, bot) if e["event_id"] not in seen], 30) or []
+        bot_log = open(os.path.join(a.work, "bot.log"), errors="replace").read()
+        check("report: sent encrypted in an encrypted room",
+              bool(fresh) and all(e["type"] == "m.room.encrypted" for e in fresh)
+              and "sending report attachment failed" not in bot_log, json.dumps([e["type"] for e in fresh]))
         check("recovery key written for a fresh account", os.path.exists(os.path.join(state, "recovery-key")))
         trust = ep.device_trust(bot)
         check("[e2ee] the bot's device is cross-signed", bool(trust) and all(v == "cross-signed" for v in trust.values()),
@@ -242,6 +251,25 @@ timeout = "60s"
         ok = wait_for(lambda: any("kicked " + users["silent"].user in e.get("content", {}).get("body", "")
                                   for e in bot_notices(admin, control, bot)), 10)
         check("audit lines reach the log room", bool(ok))
+        admin.send(control, ".hallpass report all 365d")
+        report = wait_for(lambda: next((e for e in bot_notices(admin, control, bot)
+                                        if e["content"].get("msgtype") == "m.file"), None), 30)
+        html = ""
+        if report:
+            server, media = report["content"]["url"].removeprefix("mxc://").split("/", 1)
+            req = urllib.request.Request(f"{base}/_matrix/client/v1/media/download/{server}/{media}",
+                                         headers={"Authorization": "Bearer " + admin.token})
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                html = resp.read().decode()
+        check("report: an HTML file with the kicks arrives in the control room",
+              html.startswith("<!DOCTYPE html>") and "Hallpass report" in html and r_any in html,
+              json.dumps(report.get("content") if report else None))
+        # The report data holds per-day counts in `kinds` order; the room's kicks are in it.
+        blob = re.search(r'<script type="application/json" id="report-data">(.*?)</script>', html, re.S)
+        data = json.loads(blob.group(1)) if blob else {}
+        k = 1 + data["kinds"].index("kicked") if blob else 0
+        kicked = sum(row[k] for r in data.get("rooms", []) if r["id"] == r_any for row in r["d"] if len(row) > k)
+        check("report: the data counts the kicks of the room", kicked >= 1, f"kicked {kicked}")
 
         # nick: the bot's display name in one room only, then back to its profile name.
         profile = admin.req("GET", f"/_matrix/client/v3/profile/{admin.q(bot)}")[1].get("displayname")

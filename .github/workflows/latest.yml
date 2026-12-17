@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Publishing a draft release moves the image's :latest tag to that release's version.
-# release.yml pushes only :<version>, so :latest never points at an unreviewed build.
+# Publishing a draft release moves the :latest tag of the GHCR and Docker Hub images to that
+# release's version. release.yml pushes only :<version>, so :latest never points at an
+# unreviewed build. The Docker Hub account must be the GitHub owner: the login name and the
+# image path both come from github.repository_owner.
 # A prerelease, or a tag with `-` (an rc published without the prerelease flag), does not move it.
 name: latest
 
@@ -23,7 +25,7 @@ jobs:
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_USERNAME: ${{ github.repository_owner }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           repo="ghcr.io/${GITHUB_REPOSITORY,,}"
@@ -31,6 +33,7 @@ jobs:
           v="${TAG#v}"
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           # Copies the manifest on the registry, so :latest has the same digest.
-          docker buildx imagetools create -t "$repo:latest" "$repo:$v"
+          docker buildx imagetools create --prefer-index=false -t "$repo:latest" "$repo:$v"
           echo "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
-          docker buildx imagetools create -t "$hub:latest" "$hub:$v"
+          # From GHCR, so a failed Docker Hub push of :$v in release.yml cannot leave :latest missing.
+          docker buildx imagetools create --prefer-index=false -t "$hub:latest" "$repo:$v"

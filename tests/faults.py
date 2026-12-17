@@ -371,14 +371,14 @@ def refresh_outage(ctx):
     proxy.failing = True
     # Lifetime 60s: by 100s the token has expired and the retries have backed off a few times.
     time.sleep(100)
-    log = bot.log()
-    check("[refresh] refreshes were refused", proxy.refused >= 2, f"{proxy.refused} refused")
-    check("[refresh] the bot retries the refresh", "token refresh failed; trying again" in log, log[-600:])
+    check("[refresh] the bot retries the refused refresh", proxy.refused >= 2, f"{proxy.refused} refused")
     check("[refresh] still running during the outage (no exit 3)", bot.proc.poll() is None, f"rc {bot.proc.returncode}")
+    session = os.path.join(bot.state, "session.json")
+    with open(session) as f:
+        before = f.read()
     proxy.failing = False
-    check("[refresh] refreshed after the outage",
-          bool(wait_for(lambda: "access token refreshed" in bot.log() or bot.proc.poll() is not None, 120)
-               and bot.proc.poll() is None), bot.log()[-600:])
+    check("[refresh] new tokens saved after the outage",
+          bool(wait_for(lambda: open(session).read() != before, 120)) and bot.proc.poll() is None, bot.log()[-600:])
     u = ctx.users("refresh", 1)[0]
     u.join(room)
     check("[refresh] and works: silent joiner kicked",

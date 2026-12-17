@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 [package]
 name = "matrix-hallpass"
-version = "0.1.1-rc2"
+version = "0.1.1-rc3"
 edition = "2024"
 rust-version = "1.96"
 license = "AGPL-3.0-or-later"
@@ -15,12 +15,12 @@ categories = ["command-line-utilities"]
 publish = false
 
 [dependencies]
-matrix-sdk = { version = "=0.19.1", default-features = false, features = ["e2e-encryption", "sqlite", "bundled-sqlite", "rustls-aws-lc-rs"] }
+matrix-sdk = { version = "=0.21.0", default-features = false, features = ["e2e-encryption", "sqlite", "bundled-sqlite", "rustls-aws-lc-rs"] }
 tokio = { version = "1.48", default-features = false, features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["raw_value"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std", "display"] }
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "json"] }
 anyhow = "1.0.100"
@@ -31,6 +31,7 @@ url = "2.5"
 futures-util = { version = "0.3", default-features = false }
 rpassword = "7.4"
 unicode-normalization = "0.1"
+mime = "0.3"
 
 [profile.release]
 lto = "thin"
@@ -38,6 +39,10 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 overflow-checks = true
+
+[dev-dependencies]
+base64 = "0.22.1"
+sha2 = "0.10.9"
 
 [lints.rust]
 unsafe_code = "forbid"

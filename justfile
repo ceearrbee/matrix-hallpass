@@ -24,6 +24,10 @@ e2e:
 load:
     ./tests/e2e.sh load
 
+# Browser test of the report script (needs Node 22+ and Chrome; CHROME sets the command).
+report-js:
+    node tests/report_js.mjs
+
 container:
     podman build -f deploy/Containerfile --build-arg REVISION=$(git rev-parse HEAD 2>/dev/null || echo unknown) -t matrix-hallpass .
 

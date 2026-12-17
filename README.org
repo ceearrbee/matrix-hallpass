@@ -4,7 +4,7 @@ A Matrix bot that kicks new room members who don't answer a challenge in time.
 
 When someone joins a watched room, hallpass posts a notice asking for a message, a phrase or a code. If nothing arrives before the timeout, it kicks them. With ~ban_after~ set, an account kicked that many times within ~ban_window~ is banned on the last one.
 
-Written in Rust on [[https://github.com/matrix-org/matrix-rust-sdk][matrix-rust-sdk]] 0.19.1. Website: [[https://ceearrbee.github.io/matrix-hallpass/][ceearrbee.github.io/matrix-hallpass]].
+Written in Rust on [[https://github.com/matrix-org/matrix-rust-sdk][matrix-rust-sdk]] 0.21.0. Website: [[https://ceearrbee.github.io/matrix-hallpass/][ceearrbee.github.io/matrix-hallpass]].
 
 * Check modes
 Each room picks one mode:
@@ -27,11 +27,11 @@ Before you start: create a password-capable bot account, turn off its homeserver
 With Podman (setup wizard + Quadlet):
 #+begin_src sh
 podman run -it --rm -v matrix-hallpass-data:/data:Z \
-  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc2 setup
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc3 setup
 # Then copy deploy/matrix-hallpass.container to ~/.config/containers/systemd/,
-# remove Secret=hallpass_password and the config.toml Volume= line, and set Exec=--config /data/config.toml
+# remove Exec=, Secret=hallpass_password and the config.toml Volume= line, so the bot reads /data/config.toml
 #+end_src
-The same image is also mirrored on Docker Hub as ~docker.io/ceearrbee/matrix-hallpass:0.1.1-rc2~. For headless Podman with ~podman secret~ or for systemd, see [[file:docs/install.org][docs/install.org]].
+The same image is also mirrored on Docker Hub as ~docker.io/ceearrbee/matrix-hallpass:0.1.1-rc3~. For headless Podman with ~podman secret~ or for systemd, see [[file:docs/install.org][docs/install.org]].
 
 With systemd and the release binary (without running ~setup~ as root):
 #+begin_src sh
