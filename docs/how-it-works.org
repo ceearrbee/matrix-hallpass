@@ -8,7 +8,7 @@ The challenge is plain text. It does nothing against a person, or a bot that can
 
 * Join process
 1. Someone joins a watched room.
-2. The bot posts a notice that says what to do and how long they have. Joins within 2 seconds share one notice (except in ~code~ mode, where each user needs their own code).
+2. The bot posts a notice that says what to do and how long they have. Joins within 2 seconds share one notice (except in ~code~ mode, where each user needs their own code, and in ~react~ mode, where one or two users get a notice of their own and more share notices that name each user's emoji).
 3. The person answers before the time limit (~timeout~, 10 minutes by default).
 4. If they pass, they stay. They are not checked again (~remember_passed~).
 5. If they do not pass, the bot kicks them. With ~ban_after~ set, the Nth kick within ~ban_window~ is a ban.
@@ -22,25 +22,39 @@ Each room picks one mode:
 | ~count~  | ~count~ such events                                                                   | low           | joins within 2s share 1 group notice                                         | counts as a message       |
 | ~phrase~ | a text message equal to ~phrase~; case, spacing, quotes and end punctuation are ignored | medium        | joins within 2s share 1 group notice; extra words around it do not match     | re-requests keys (3 tries)|
 | ~code~   | the random 6-character code in their notice                                           | higher        | code notices capped at 2 per 2s per room; works with surrounding text        | re-requests keys (3 tries)|
+| ~react~  | the emoji named in their notice, as a reaction to that notice                         | low           | own notice for up to 2 joiners at once, else up to 25 share one; 2 per 2s per room | reactions are not encrypted |
 
 Details:
 - A reply to the notice does not pass on its own: the bot strips the quoted fallback, which holds the code.
-- Edits and reactions never count.
+- Edits never count. Reactions count only in ~react~ mode, on the notice that names the user.
+- In ~react~ mode the notice names the emoji in words. Without ~emoji~ set, each joiner gets a random one of 12. Skin tones are ignored.
 - Prefixing an answer with ~.hallpass <code>~ also works.
 - ~max_attempts~ removes someone early after that many wrong phrase or code answers (with reason `"Too many wrong answers"`). Wrong guesses get no reply until removal.
 - The pass time in ~report~ is measured to the message's own time. For a message found in history or decrypted later, that is the sender's server timestamp, limited to the range from the join to now.
 - In encrypted rooms, ~any~ and ~count~ treat an event the bot cannot decrypt as activity. In ~phrase~ and ~code~ modes, undecryptable events do not pass; before removing someone, the bot asks for keys up to 3 times with a growing wait, in case the room key arrives late.
+
+** Muted rooms: voice after the check
+~.hallpass mute <room> on~ (bot admins) makes newcomers unable to post until they pass. It sets the room to ~react~ mode, raises the level to post to 1 and keeps reactions at the level of newcomers. Someone who reacts with the right emoji gets power level 1 (voice), and their notice is deleted. ~mute <room> off~ undoes the levels.
+- The bot must be allowed to change ~m.room.power_levels~, which takes level 100 in most rooms. ~rooms~ and the log room say when it cannot.
+- Everyone the bot lets in gets voice: people who answer, ~pass~, ~exempt~, a cross-room pass, and joiners who are exempt.
+- Someone with a power level set by hand keeps it, 0 and -1 included. To silence a member who has voice, set them to -1. Removing their level is not enough: they get voice again when they rejoin.
+- A room muted by hand works too, if posting needs exactly level 1. The bot gives nothing in a room where posting needs more, such as an announcement room.
+- ~mute on~ also mutes members already in the room without a power level. The bot does not give them voice.
+- While the room is muted, ~mode~, ~reset~ and ~dryrun <room> on~ are refused when they would stop newcomers from getting voice. Run ~mute <room> off~ first.
+- ~disable~, ~unwatch~, ~dryrun all on~ and a config file edit are not refused, and leave the room muted with nobody getting voice. The reply says so, or a log-room line after a reload. Run ~mute <room> off~ before those too.
+- A failed grant is tried again until it works, at most 15 minutes apart, also after a restart.
 
 ** Leaving and rejoining
 Leaving and joining again does not reset the clock. Someone who rejoins after their deadline gets 2 more minutes.
 
 * Exemptions
 - anyone in ~admins~
-- anyone with a power level above ~exempt_power_above~ (in v12 rooms the room creators have unlimited power)
+- anyone with a power level above ~exempt_power_above~, and above 1, which is only voice (in v12 rooms the room creators have unlimited power)
 - users and servers in ~allow_users~ and ~allow_servers~
 - users exempted with the ~exempt~ command
-- people who passed before (turn this off with ~remember_passed = false~)
-- people invited by someone with a power level above ~exempt_power_above~. An invite from an ordinary member does not count. ~exempt_invited = false~ turns this off.
+- people who passed before (turn this off with ~remember_passed = false~). A ban drops the earlier pass.
+- people who passed in another watched room that this room trusts (~cross_room_pass~, off by default)
+- people invited by someone with a power level above ~exempt_power_above~, and above 1. An invite from an ordinary member does not count. ~exempt_invited = false~ turns this off.
 
 *Important for invite-only rooms and non-Synapse servers:*
 - In an invite-only room (~join_rule~ is ~invite~, ~knock~, ~knock_restricted~, or ~private~), set ~exempt_invited = false~ if you want moderator-invited joiners to be checked. If the bot joins an invite-only room with ~exempt_invited~ on, it posts a warning in the log room.
@@ -84,7 +98,7 @@ What new joiners see:
 Optional FAQ snippet for room rules:
 #+begin_src text
 New members have 10 minutes to answer the verification notice in the room.
-Send a new message (edits and emoji reactions do not count). If you reply to
+Send a new message (edits do not count, nor do emoji reactions unless the notice asks for one). If you reply to
 the notice, make sure your reply still contains your answer or code.
 #+end_src
 
@@ -96,11 +110,15 @@ Everything is in ~state.db~, a SQLite file in the state directory:
 - exemptions added with ~exempt~
 - settings changed with ~set~
 - rooms added with ~watch~
+- users who passed and still wait for voice (~react~ mode)
 - 30 days of ~stats~, and 365 days of daily counts per room for ~report~
 
 hallpass writes each sync batch and the new sync position in one transaction. On replay it matches joins and messages by event ID and counts nothing twice.
 
 * Limitations
+- Voice is stored per user in one power levels event of at most 64 KiB, which holds roughly 1,000 to 1,500 people. A muted room larger than that cannot give more voice.
+- Matrix cannot change power levels atomically. A moderator's change made in the moment between the bot's read and write is lost.
+- Joiners the bot does not check (see "Restarts and missed events") stay muted in a muted room until a moderator gives them voice.
 - The check is text. It only stops bots that cannot read.
 - Login is by password through ~/login~, and password UIA for cross-signing setup. The bot account must allow password login. OIDC/MAS-only login and OAuth UIA are not supported.
 - Refresh-token rotation is not crash-safe. If the process dies between a token refresh and saving ~session.json~, the next start exits with code 3 and needs a new login (a new device).
@@ -108,7 +126,7 @@ hallpass writes each sync batch and the new sync position in one transaction. On
 - A member event without ~prev_content~ counts as a join. A profile change from a server that leaves it out would check a member again. This has not been seen on Synapse.
 - During catch-up, commands with a server timestamp more than 5 minutes old are dropped. This is the one place the bot trusts a server timestamp, and it only affects allowed senders.
 - A raid that arrives with sync gaps costs one history read per joiner the room scan did not reach: up to 10 pages each, two reads for some after a later gap, 4 at a time. The room scan reaches 50 joiners per 30 seconds.
-- In ~code~ mode, a raid of more than about 50 joiners within 2 seconds means later joiners see their notice late. Code notices are capped at 2 per room every 2 seconds.
+- In ~code~ mode, a raid of more than about 50 joiners within 2 seconds means later joiners see their notice late. Code notices are capped at 2 per room every 2 seconds. ~react~ mode has the same cap, and shares notices the same way once more than 2 joiners wait. The wait is added to their deadline. With Synapse's default limits (one message per 5 seconds after the first 10) notices are slower: in a 60-joiner ~react~ raid at about 1.3 joins per second, everyone was named in a notice before any kick.
 - Only tested on Synapse. Load tests: 4000 joiners on a local Synapse with rate limits off, and 60-joiner raids (40 silent) with Synapse's default limits. In those raids, kicks landed 39 to 41 seconds after the deadline at the median, and up to about 3 minutes at most. With the rate-limit override, they landed within 0.2 seconds. Not tested with rooms of 100,000 members or over long runs.
 - On a homeserver you do not run, such as matrix.org, you cannot turn off rate limits for the bot. Kicks in a raid go at the server's rate: with Synapse defaults, about one every 5 seconds after the first 10. A lower ~max_pending_per_room~ and ~ban_after = 1~ cut the number of requests.
 - Pass messages (~pass_template~) wait in memory. A restart drops those not yet posted.

@@ -11,6 +11,7 @@ mod config;
 mod duration;
 mod engine;
 mod events;
+mod levels;
 mod matrix;
 mod policy;
 mod sdnotify;
@@ -411,6 +412,9 @@ async fn run(
 /// directory is created at start (often by systemd `StateDirectory=` as another user), so
 /// then only its nearest existing ancestor must be a directory.
 fn check_state_dir(state: &std::path::Path) -> Result<(), String> {
+    if state.symlink_metadata().is_ok() && !state.exists() {
+        return Err(format!("directory {} is a broken symlink", state.display()));
+    }
     let dir = state.ancestors().find(|p| !p.as_os_str().is_empty() && p.exists()).unwrap_or(std::path::Path::new("."));
     let what = if dir == state { "directory".to_owned() } else { format!("ancestor {}", dir.display()) };
     if !std::fs::metadata(dir).map_err(|e| e.to_string())?.is_dir() {

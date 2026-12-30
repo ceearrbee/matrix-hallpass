@@ -12,7 +12,7 @@ Start with ~dry_run~ on (the setup wizard turns it on in ~[defaults]~, so rooms 
 
 * Get the bot
 ** Release binary or container image
-Each [[https://github.com/ceearrbee/matrix-hallpass/releases][release]] has a binary for x86_64 Linux (glibc 2.36 or newer) and a container image on GHCR (~ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc3~) and Docker Hub (~docker.io/ceearrbee/matrix-hallpass:0.1.1-rc3~). On hosts with an older glibc, such as RHEL or AlmaLinux 9 (glibc 2.34), use the container image or build from source. Each release ships ~THIRD-PARTY-LICENSES.txt~ (in the image: ~/usr/share/doc/matrix-hallpass/~).
+Each [[https://github.com/ceearrbee/matrix-hallpass/releases][release]] has a binary for x86_64 Linux (glibc 2.36 or newer) and a container image on GHCR (~ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc4~) and Docker Hub (~docker.io/ceearrbee/matrix-hallpass:0.1.1-rc4~). On hosts with an older glibc, such as RHEL or AlmaLinux 9 (glibc 2.34), use the container image or build from source. Each release ships ~THIRD-PARTY-LICENSES.txt~ (in the image: ~/usr/share/doc/matrix-hallpass/~).
 
 ** Build from source
 You need Rust 1.96 or newer, a C compiler, ~cmake~ and ~clang~. The last two build the bundled SQLite and aws-lc.
@@ -63,7 +63,7 @@ Without ~store_passphrase~, the bot makes a random 64-character hex passphrase o
 matrix-hallpass setup
 # in a container (docker works the same way):
 podman run -it --rm -v matrix-hallpass-data:/data:Z \
-  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc3 setup
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc4 setup
 #+end_src
 
 What it does:
@@ -78,7 +78,7 @@ On first start the bot logs in with the ~password~ credential and saves ~session
 
 * Deployment paths
 ** Path A: Podman Quadlet with setup wizard
-The container image ~ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc3~ is distroless, runs as user 65532, with a read-only root and no capabilities. State lives in the volume ~matrix-hallpass-data~ at ~/data~.
+The container image ~ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc4~ is distroless, runs as user 65532, with a read-only root and no capabilities. State lives in the volume ~matrix-hallpass-data~ at ~/data~.
 
 1. Run the setup wizard in the container (above). It writes ~/data/config.toml~ and prints the recovery key.
 2. Copy [[file:../deploy/matrix-hallpass.container][deploy/matrix-hallpass.container]] to ~~/.config/containers/systemd/~.
@@ -131,6 +131,9 @@ systemctl daemon-reload && systemctl enable --now matrix-hallpass
 The state directory is ~/var/lib/matrix-hallpass~ (on disk: ~/var/lib/private/matrix-hallpass~). The recovery key lands in ~recovery-key~ there.
 
 Memory grows with the members of the watched rooms: the bot keeps every member ID, about 60 bytes each. 100 rooms of 100,000 members take roughly 600 MB.
+
+* Backups
+Stop the bot, then copy the whole state directory. A copy of ~state.db~ alone can miss recent rows: they may still be in ~state.db-wal~, also after a clean stop.
 
 * Upgrading and rolling back
 Before a schema migration the bot copies ~state.db~ to ~state.db.pre-v<N>~ (mode 0600) in the same directory. The copy holds user IDs past the 30-day retention; delete it once the new version runs well.

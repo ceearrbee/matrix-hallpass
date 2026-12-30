@@ -197,8 +197,8 @@ impl Engine {
         ban: bool,
         from: &RoomId,
     ) -> Result<Reply, String> {
-        let room = target.ok_or_else(|| "name a room: add `!room:server` before the user".to_owned())?;
-        let key = (room.to_owned(), user);
+        let room = self.need_room(target.map(ToOwned::to_owned))?;
+        let key = (room, user);
         if key.1 == self.bot {
             return Err("cannot moderate the bot itself".to_owned());
         }
@@ -222,6 +222,7 @@ impl Engine {
             if e.phase == Phase::Removing {
                 // A kick is in flight: its result issues the ban (or a not-member result does).
                 e.p.extra.force_ban = true;
+                e.p.extra.cannot_ban = false;
                 e.p.extra.fail_reason = Some(reason);
                 self.save(&key);
                 self.audit_record(Level::Info, "ban requested", Some(&key.0), Some(&key.1), &format!("by {actor}"));
@@ -229,6 +230,7 @@ impl Engine {
             }
             if ban {
                 e.p.extra.force_ban = true;
+                e.p.extra.cannot_ban = false;
             }
             e.p.needs_verify = false;
             e.p.extra.utd.clear();
@@ -289,6 +291,7 @@ impl Engine {
             Cmd::Get(key) => Ok(self.cmd_get(&self.need_room(target)?, &key)),
             Cmd::Preview(key) => Ok(self.cmd_preview(actor, &self.need_room(target)?, &key)),
             Cmd::Unset(key) => self.cmd_unset(actor, &self.need_room(target)?, &key),
+            Cmd::Mute(on) => self.cmd_mute(actor, &self.need_room(target)?, on, from),
             Cmd::Reset => self.cmd_reset_room(actor, &self.need_room(target)?),
             Cmd::Config { bot } => self.cmd_config(actor, if bot { None } else { target.as_deref() }),
             Cmd::Enable(d) => self.cmd_enable(actor, &self.need_room(target)?, true, d),
@@ -402,6 +405,7 @@ impl Engine {
         };
         let show = matches!(change, Change::Show);
         let value = change.map(|on| if on { "on" } else { "off" }.to_owned());
+        let voice_before = self.rooms_giving_voice();
         let mut reply = self.change_bot(actor, config::META_DRY_RUN, "dry_run", value, |o, v| {
             o.dry_run = v.map(|v| v == "on");
         })?;
@@ -412,6 +416,9 @@ impl Engine {
         let dry = self.dry_rooms().len();
         if !show && !self.cfg.bot.dry_run && dry > 0 {
             let _ = write!(reply.plain, "; {dry} room(s) stay in dry run from their own settings or [defaults]");
+        }
+        if let Some(warning) = self.voice_lost(&voice_before) {
+            let _ = write!(reply.plain, "; {warning}");
         }
         Ok(reply)
     }
@@ -432,12 +439,7 @@ impl Engine {
     /// its `watched` row, a config-file room in `room_names`, which wins over the file.
     fn cmd_rename(&mut self, actor: &UserId, r: &RoomRef, name: Option<String>) -> Result<Reply, String> {
         self.admin_only(actor, "rename rooms")?;
-        let room = match r {
-            RoomRef::Id(id) => Some(id.clone()),
-            RoomRef::Name(n) => self.cfg.room_by_name(n).map(|c| c.id.clone()),
-            RoomRef::Alias(_) => self.resolve_room(r),
-        };
-        let Some(room) = room.filter(|id| self.is_watched(id)) else {
+        let Some(room) = self.resolve_room(r).filter(|id| self.is_watched(id)) else {
             return Err("that room is not watched".to_owned());
         };
         if let Some(n) = &name {
@@ -547,12 +549,7 @@ impl Engine {
     /// pending users are let go (their rows stay), and the bot stays in the room.
     fn cmd_unwatch(&mut self, actor: &UserId, r: &RoomRef) -> Result<Reply, String> {
         self.admin_only(actor, "unwatch rooms")?;
-        let room = match r {
-            RoomRef::Id(id) => Some(id.clone()),
-            RoomRef::Name(n) => self.cfg.room_by_name(n).map(|c| c.id.clone()),
-            RoomRef::Alias(_) => self.resolve_room(r),
-        };
-        let Some(room) = room.filter(|id| self.is_watched(id)) else {
+        let Some(room) = self.resolve_room(r).filter(|id| self.is_watched(id)) else {
             return Err("that room is not watched".to_owned());
         };
         let shown = self.room_display(&room);
@@ -562,6 +559,7 @@ impl Engine {
         }
         self.write_cmd(|s| s.remove_watched(&room))?;
         let pending = self.pending_count(Some(&room));
+        let voice_before = self.rooms_giving_voice();
         self.drop_room(&room);
         let mut cfg = (*self.cfg).clone();
         cfg.rooms.retain(|c| c.id != room);
@@ -573,11 +571,15 @@ impl Engine {
             Some(actor),
             &format!("{pending} pending let go"),
         );
-        Ok(Reply::plain(format!(
+        let mut reply = format!(
             "stopped watching {shown}; {pending} pending user(s) go unchecked while it is unwatched, and a watch \
              within {} days checks them again. The bot is still in the room.",
             config::STATS_RETENTION.as_secs() / 86_400
-        )))
+        );
+        if let Some(warning) = self.voice_lost(&voice_before) {
+            let _ = write!(reply, " Note: {warning}.");
+        }
+        Ok(Reply::plain(reply))
     }
 
     fn cmd_status(&self, target: Option<&RoomId>) -> Reply {
@@ -625,7 +627,7 @@ impl Engine {
     fn cmd_pass(&mut self, actor: &UserId, room: OwnedRoomId, user: OwnedUserId) -> Result<Reply, String> {
         let key = (room, user);
         if self.entries.get(&key).is_some_and(|e| e.p.left_at.is_none()) {
-            self.finish(&key, Resolution::Passed(format!("let in by {actor}")));
+            self.finish(&key, Resolution::Passed(PassedBy::LetIn(actor.to_owned())));
             Ok(Reply::plain(format!("{} passed", key.1)))
         } else {
             Err(format!("{} is not pending", key.1))
@@ -636,7 +638,7 @@ impl Engine {
         self.write_cmd(|s| s.add_exempt(&room, &user, actor, now_ms()))?;
         let key = (room, user);
         if self.entries.get(&key).is_some_and(|e| e.p.left_at.is_none()) {
-            self.finish(&key, Resolution::Passed(format!("exempted by {actor}")));
+            self.finish(&key, Resolution::Passed(PassedBy::Exempted(actor.to_owned())));
         }
         self.audit_record(Level::Info, "exempted", Some(&key.0), Some(&key.1), &format!("by {actor}"));
         Ok(Reply::plain(format!("{} is exempt", key.1)))
@@ -709,10 +711,29 @@ impl Engine {
 
     fn cmd_forget(&mut self, room: &RoomId, user: &UserId) -> Result<Reply, String> {
         let removed = self.write_cmd(|s| s.remove_passed(room, user))?;
-        if removed {
-            Ok(Reply::plain(format!("{user} will be checked on their next join")))
+        let policy = self.policy(room);
+        let other = if policy.cross_room_pass == config::CrossRoomPass::Off {
+            None
         } else {
-            Err(format!("{user} had not passed"))
+            let rooms = self.read_cmd(self.store.passed_rooms(user))?;
+            rooms.into_iter().find(|src| self.is_watched(src) && policy.trusts_pass_from(room, src))
+        };
+        if removed {
+            let msg = match other {
+                Some(src) => {
+                    let src = self.room_display(&src);
+                    format!(
+                        "{user}'s pass here is dropped, but they are still trusted via {src}; `forget` them there too"
+                    )
+                }
+                None => format!("{user} will be checked on their next join"),
+            };
+            Ok(Reply::plain(msg))
+        } else {
+            match other {
+                Some(src) => Err(format!("{user} had not passed here (note: passed in {})", self.room_display(&src))),
+                None => Err(format!("{user} had not passed")),
+            }
         }
     }
 
@@ -730,10 +751,14 @@ impl Engine {
         let mut layer = before.clone();
         let base = self.policy(room);
         for (key, value) in pairs {
-            if matches!(key.as_str(), "allow_users" | "allow_servers") && commands::is_incremental_list(value) {
-                commands::apply_incremental_list(&mut layer, &base, key, value)?;
+            let resolved_value =
+                if key == "cross_room_rooms" { self.resolve_cross_room_list(value) } else { value.clone() };
+            if matches!(key.as_str(), "allow_users" | "allow_servers" | "cross_room_rooms")
+                && commands::is_incremental_list(&resolved_value)
+            {
+                commands::apply_incremental_list(&mut layer, &base, key, &resolved_value)?;
             } else {
-                commands::set(&mut layer, key, value)?;
+                commands::set(&mut layer, key, &resolved_value)?;
             }
         }
         let nick_before = self.policy(room).nick;
@@ -755,6 +780,17 @@ impl Engine {
         if pairs.iter().any(|(k, _)| k == "dry_run") && !self.policy(room).dry_run && self.cfg.bot.dry_run {
             done.push_str("; note: global dry_run is on, so this room stays in dry-run");
         }
+        let p = self.policy(room);
+        if p.cross_room_pass == config::CrossRoomPass::Off
+            && pairs.iter().any(|(k, _)| k == "cross_room_rooms" || k == "cross_room_pass_template")
+        {
+            done.push_str("; note: cross_room_pass is off, so this has no effect yet");
+        } else if p.cross_room_pass == config::CrossRoomPass::Allow
+            && p.cross_room_rooms.is_empty()
+            && pairs.iter().any(|(k, _)| k == "cross_room_pass" || k == "cross_room_rooms")
+        {
+            done.push_str("; note: cross_room_rooms is empty, so no room is trusted yet");
+        }
         let pending = self.pending_count(Some(room));
         Ok(Reply::plain(if pending == 0 {
             done
@@ -764,6 +800,77 @@ impl Engine {
                  (they may also answer a new phrase; max_attempts applies to them now)"
             )
         }))
+    }
+
+    /// Mute newcomers of a room, or undo it. Admins only: it edits the room's permissions
+    /// with the bot's power, which a moderator may not have.
+    fn cmd_mute(&mut self, actor: &UserId, room: &RoomId, on: bool, from: &RoomId) -> Result<Reply, String> {
+        self.admin_only(actor, "mute newcomers")?;
+        let policy = self.policy(room);
+        if self.cfg.dry(&policy) {
+            return Err("this room is in dry run, where nothing is changed; turn it off first".to_owned());
+        }
+        if on {
+            if !policy.enabled {
+                return Err("checks are disabled here, so nobody could get voice; `enable` the room first".to_owned());
+            }
+            let others =
+                self.entries_in(room).filter(|(_, e)| e.p.left_at.is_none() && e.p.mode != Mode::React).count();
+            if others > 0 {
+                return Err(format!(
+                    "{others} pending user(s) must still post to pass and could not; try again once `pending` is empty"
+                ));
+            }
+            // First the mode, so nobody joins a muted room with a check they cannot pass.
+            if policy.mode != Mode::React {
+                self.cmd_set(actor, room, &[("mode".to_owned(), "react".to_owned())])?;
+            }
+        }
+        self.audit_record(
+            Level::Info,
+            "mute requested",
+            Some(room),
+            Some(actor),
+            if on { "newcomers muted until they pass" } else { "newcomers not muted" },
+        );
+        self.send(Outgoing::SetMute { room: room.to_owned(), on, reply_room: from.to_owned() });
+        Ok(Reply::plain("changing the room's power levels"))
+    }
+
+    /// Refuse a change that would leave newcomers of a muted room with no way to get voice.
+    fn check_mute_kept(&self, room: &RoomId, new: &Policy) -> Result<(), String> {
+        let gives_voice = |p: &Policy| p.mode == Mode::React && !self.cfg.dry(p);
+        let muted = self.rooms.get(room).is_some_and(|st| st.muted);
+        if muted && gives_voice(&self.policy(room)) && !gives_voice(new) {
+            return Err(format!(
+                "newcomers are muted here and could not get voice; a bot admin must run `{} mute off` for this room first",
+                self.cfg.bot.command_prefix
+            ));
+        }
+        Ok(())
+    }
+
+    /// The muted rooms where newcomers can get voice, with the name replies use.
+    pub(super) fn rooms_giving_voice(&self) -> Vec<(OwnedRoomId, String)> {
+        self.watched_rooms()
+            .into_iter()
+            .filter(|r| self.rooms.get(*r).is_some_and(|st| st.muted))
+            .filter(|r| {
+                let p = self.policy(r);
+                p.enabled && p.mode == Mode::React && !self.cfg.dry(&p)
+            })
+            .map(|r| (r.clone(), self.room_display(r)))
+            .collect()
+    }
+
+    /// A sentence naming the rooms of `before` (`rooms_giving_voice`) where nobody gives
+    /// newcomers voice any more, if any.
+    pub(super) fn voice_lost(&self, before: &[(OwnedRoomId, String)]) -> Option<String> {
+        let now = self.rooms_giving_voice();
+        let lost: Vec<&str> =
+            before.iter().filter(|(r, _)| !now.iter().any(|(n, _)| n == r)).map(|(_, name)| name.as_str()).collect();
+        (!lost.is_empty())
+            .then(|| format!("newcomers stay muted in {} and the bot no longer gives them voice", lost.join(", ")))
     }
 
     /// One setting as `config` shows it, `key = value`, `*` when changed by command.
@@ -789,15 +896,20 @@ impl Engine {
                 if !p.notify {
                     notes.push(format!("welcome is off, so it is not posted (`{prefix} welcome on`)"));
                 }
-                let template = p.notice_template.as_deref().unwrap_or_else(|| default_template(p.mode));
+                let builtin = self.builtin_notice(room, p.mode);
+                let template = p.notice_template.as_deref().unwrap_or(builtin);
+                let sample = match p.mode {
+                    Mode::React => p.emoji.as_deref().unwrap_or("rocket"),
+                    _ => SAMPLE_CODE,
+                };
                 let user = actor.as_str();
                 (
-                    text::render(template, user, SAMPLE_CODE, &left, phrase, p.count),
+                    text::render(template, user, sample, &left, phrase, p.count),
                     render_challenge_html(
                         p.notice_template.as_deref(),
-                        p.mode,
+                        builtin,
                         user,
-                        Some(SAMPLE_CODE),
+                        Some(sample),
                         &left,
                         phrase,
                         p.count,
@@ -808,6 +920,9 @@ impl Engine {
                 if p.mode == Mode::Code {
                     notes.push("never posted in mode code: each code goes to its user".to_owned());
                 }
+                if p.mode == Mode::React {
+                    notes.push("never posted in mode react: each user gets a notice".to_owned());
+                }
                 group_notice(&p, p.mode, &left, p.count, p.phrase.as_deref())
             }
             "pass_template" => match p.pass_template.as_deref() {
@@ -815,6 +930,24 @@ impl Engine {
                 None => {
                     return Reply::plain(format!(
                         "passmsg is off; turn it on with `{prefix} passmsg \"Welcome, {{user}}!\"`"
+                    ));
+                }
+            },
+            "cross_room_pass_template" => match p.cross_room_pass_template.as_deref() {
+                Some(t) => {
+                    if p.cross_room_pass == config::CrossRoomPass::Off {
+                        notes.push(format!("cross_room_pass is off (`{prefix} crosspass all`)"));
+                    }
+                    let sample_from = self
+                        .watched_rooms()
+                        .into_iter()
+                        .find(|r| r.as_str() != room.as_str())
+                        .map_or_else(|| "lobby".to_owned(), |r| report::one_line(&self.room_display(r), 80));
+                    render_cross_welcome_batch(t, &sample_from, std::slice::from_ref(&actor.to_owned()))
+                }
+                None => {
+                    return Reply::plain(format!(
+                        "crossmsg is off; turn it on with `{prefix} crossmsg \"Welcome, {{user}}!\"`"
                     ));
                 }
             },
@@ -858,6 +991,20 @@ impl Engine {
             .unwrap_or_else(|| room.to_string())
     }
 
+    fn resolve_cross_room_list(&self, value: &str) -> String {
+        commands::split_list(value)
+            .into_iter()
+            .map(|item| {
+                let (prefix, raw) = match item.chars().next() {
+                    Some(c @ ('+' | '-')) => (c.to_string(), &item[1..]),
+                    _ => (String::new(), item.as_str()),
+                };
+                if let Some(r) = self.cfg.room_by_name(raw) { format!("{prefix}{}", r.id) } else { item }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn need_room(&self, target: Option<OwnedRoomId>) -> Result<OwnedRoomId, String> {
         let p = &self.cfg.bot.command_prefix;
         let example = self.cfg.room_names().into_iter().next().unwrap_or_else(|| "!room:server".to_owned());
@@ -877,7 +1024,7 @@ impl Engine {
         self.check_join_rule(room);
         self.audit_record(Level::Info, "setting reset", Some(room), Some(actor), key);
         let line = self.setting_line(room, key);
-        Ok(Reply::plain(format!("{line} (reset)")))
+        Ok(Reply::plain(format!("{line} (reset) in {}", self.room_display(room))))
     }
 
     /// Turn checks in a room on or off now. Turning off works whatever else is stored; so
@@ -924,6 +1071,7 @@ impl Engine {
             let timer = if self.toggles.contains_key(room) { "the running timer stays" } else { "no timer set" };
             return Ok(Reply::plain(format!("checks are already {word} in {shown}; {timer}")));
         }
+        let voice_before = self.rooms_giving_voice();
         self.set_enabled(room, on, false)?;
         let had = self.toggles.remove(room).is_some();
         if let Some(d) = for_ {
@@ -936,10 +1084,14 @@ impl Engine {
         let detail = for_.map_or(String::new(), |d| format!("for {}", Human(d)));
         self.audit_record(Level::Info, word, Some(room), Some(actor), &detail);
         let shown = self.room_display(room);
-        Ok(Reply::plain(match for_ {
+        let mut reply = match for_ {
             Some(d) => format!("checks {word} in {shown} for {}; {back} again after that", Human(d)),
             None => format!("checks {word} in {shown}"),
-        }))
+        };
+        if let Some(warning) = self.voice_lost(&voice_before) {
+            let _ = write!(reply, "; {warning}");
+        }
+        Ok(Reply::plain(reply))
     }
 
     /// Delete the stored `enabled` of `room` (other stored keys stay, valid or not), so the
@@ -972,14 +1124,15 @@ impl Engine {
     fn cmd_reset_room(&mut self, actor: &UserId, room: &RoomId) -> Result<Reply, String> {
         // Read first: a read error must not cancel the timer.
         let before = self.stored_layer(room)?;
+        let policy = self.cfg.policy_for(room, None);
+        self.check_mute_kept(room, &policy)?;
         self.cancel_toggle(room)?;
         self.save_layer(room, &before, &PolicyLayer::default())?;
         let nick_before = self.policy(room).nick;
-        let policy = self.cfg.policy_for(room, None);
         self.set_conf(room, RoomConf { policy, overrides: None });
         self.send_nick_change(room, nick_before);
         self.audit_record(Level::Info, "room reset", Some(room), Some(actor), "");
-        Ok(Reply::plain(format!("settings reset to config/defaults for {room}")))
+        Ok(Reply::plain(format!("settings reset to config/defaults for {}", self.room_display(room))))
     }
 
     /// A room's effective settings, or without a room the bot settings and the defaults.
@@ -1294,6 +1447,7 @@ impl Engine {
     ) -> Result<(), String> {
         let policy = self.cfg.policy_for(room, Some(&layer));
         policy.validate()?;
+        self.check_mute_kept(room, &policy)?;
         self.save_layer(room, before, &layer)?;
         let overrides = (layer != PolicyLayer::default()).then_some(layer);
         self.set_conf(room, RoomConf { policy, overrides });

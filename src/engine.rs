@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use matrix_sdk::RoomState as SdkRoomState;
-use matrix_sdk::ruma::events::MessageLikeEventType;
 use matrix_sdk::ruma::events::room::join_rules::JoinRule;
 use matrix_sdk::ruma::events::room::power_levels::{RoomPowerLevels, UserPowerLevel};
+use matrix_sdk::ruma::events::{MessageLikeEventType, StateEventType};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, UserId};
 use tokio::sync::{mpsc, watch};
 
@@ -23,6 +23,7 @@ use crate::commands::{self, Change, Cmd, Parsed, RoomRef};
 use crate::config::{self, BotOverrides, Config, Mode, Policy, PolicyLayer};
 use crate::duration::Human;
 use crate::events::{Ev, MemberEv, Membership, MessageEv};
+use crate::levels;
 use crate::policy::{self, JoinFacts, Outcome, UserPower};
 use crate::store::{Extra, Pending, RemoveState, Store};
 use crate::sync::{SyncHealth, Synced};
@@ -107,7 +108,7 @@ const CHALLENGE_CHUNK: usize = 25;
 /// A command reply that has to be split goes out in notices of at most this many plain bytes
 /// (the HTML copy and the 64 KiB event limit leave room).
 const MAX_REPLY_BYTES: usize = 16 * 1024;
-/// Code mode: named notices posted per room per batch window. Other joiners wait
+/// Modes code and react: named notices posted per room per batch window. Other joiners wait
 /// for the next window, so a raid cannot turn the bot into a notice flood that
 /// republishes raider IDs. Other modes post one generic notice instead.
 const MAX_CODE_NOTICES_PER_WINDOW: usize = 2;
@@ -282,26 +283,26 @@ impl Entry {
     }
 }
 
-/// Joiners waiting for a challenge notice in one room, in arrival order. A dropped user
-/// leaves `waiting` at once and `order` at the next flush, so both are O(1).
-struct ChallengeQueue {
+/// Joiners waiting for a challenge notice or greeting in one room, in arrival order. A
+/// dropped user leaves `waiting` at once and `order` at the next flush, so both are O(1).
+struct ChallengeQueue<T = ()> {
     since: Instant,
-    order: Vec<OwnedUserId>,
+    order: Vec<(OwnedUserId, T)>,
     waiting: HashSet<OwnedUserId>,
     /// Code joiners held back by `MAX_CODE_NOTICES_PER_WINDOW`; their wait is added to
     /// their deadlines.
     deferred: Vec<OwnedUserId>,
 }
 
-impl ChallengeQueue {
-    fn new(order: Vec<OwnedUserId>) -> Self {
-        let waiting = order.iter().cloned().collect();
+impl<T> ChallengeQueue<T> {
+    fn new(order: Vec<(OwnedUserId, T)>) -> Self {
+        let waiting = order.iter().map(|(u, _)| u.clone()).collect();
         ChallengeQueue { since: Instant::now(), order, waiting, deferred: Vec::new() }
     }
 
-    fn push(&mut self, user: OwnedUserId) {
+    fn push(&mut self, user: OwnedUserId, data: T) {
         if self.waiting.insert(user.clone()) {
-            self.order.push(user);
+            self.order.push((user, data));
         }
     }
 
@@ -309,11 +310,24 @@ impl ChallengeQueue {
         self.waiting.remove(user);
     }
 
-    /// The users still waiting, each once.
-    fn into_users(mut self) -> Vec<OwnedUserId> {
-        self.order.into_iter().filter(|u| self.waiting.remove(u)).collect()
+    /// The entries still waiting, each user once.
+    fn into_entries(mut self) -> Vec<(OwnedUserId, T)> {
+        self.order.into_iter().filter(|(u, _)| self.waiting.remove(u)).collect()
     }
 }
+
+impl ChallengeQueue<()> {
+    fn from_users(users: Vec<OwnedUserId>) -> Self {
+        Self::new(users.into_iter().map(|u| (u, ())).collect())
+    }
+
+    fn into_users(self) -> Vec<OwnedUserId> {
+        self.into_entries().into_iter().map(|(u, ())| u).collect()
+    }
+}
+
+/// Cap on per-room `cross_greeted` cooldown entries.
+const MAX_CROSS_GREETED: usize = 1024;
 
 /// Where a message came from.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -341,6 +355,8 @@ enum Outgoing {
     Invite { room: OwnedRoomId, accept: bool },
     Join { room: OwnedRoomId, via: Vec<OwnedServerName> },
     SetNick { room: OwnedRoomId, nick: Option<String> },
+    GiveVoice { room: OwnedRoomId, users: Vec<OwnedUserId> },
+    SetMute { room: OwnedRoomId, on: bool, reply_room: OwnedRoomId },
     Audit(Line),
 }
 
@@ -356,10 +372,22 @@ pub struct DbFailure {
 /// How an entry ends. `Unwatched`: the room left the config, so the entry is forgotten in
 /// memory and its row stays on disk in case the room comes back.
 enum Resolution {
-    Passed(String),
+    Passed(PassedBy),
+    PassedElsewhere { from_room: OwnedRoomId },
     Removed { banned: bool },
     Dropped(&'static str),
     Unwatched,
+}
+
+/// Why a pending user passed.
+enum PassedBy {
+    Answered,
+    /// They were given power.
+    Promoted,
+    /// A moderator's `pass`.
+    LetIn(OwnedUserId),
+    /// A moderator's `exempt`.
+    Exempted(OwnedUserId),
 }
 
 /// A per-sender token bucket for command replies.
@@ -376,6 +404,7 @@ struct PowerDetail {
     ban: i64,
     redact: i64,
     send: i64,
+    levels: i64,
 }
 
 impl PowerDetail {
@@ -383,7 +412,8 @@ impl PowerDetail {
         let have = i64::from(pl.users.get(bot).copied().unwrap_or(pl.users_default)).to_string();
         let send_event: matrix_sdk::ruma::events::TimelineEventType = MessageLikeEventType::RoomMessage.into();
         let send = i64::from(pl.events.get(&send_event).copied().unwrap_or(pl.events_default));
-        Self { have, kick: i64::from(pl.kick), ban: i64::from(pl.ban), redact: i64::from(pl.redact), send }
+        let levels = i64::from(pl.for_state(StateEventType::RoomPowerLevels));
+        Self { have, kick: i64::from(pl.kick), ban: i64::from(pl.ban), redact: i64::from(pl.redact), send, levels }
     }
 
     fn note(&self, what: &str) -> String {
@@ -391,10 +421,22 @@ impl PowerDetail {
             "kick" => self.kick,
             "ban" => self.ban,
             "redact" => self.redact,
+            CHANGE_LEVELS => self.levels,
+            GET_REACTIONS => return "(newcomers may not send m.reaction)".to_owned(),
             _ => self.send,
         };
         format!("(have {}, need {need})", self.have)
     }
+}
+
+/// Names in `Powers::missing` for mode `react`.
+const CHANGE_LEVELS: &str = "change power levels";
+const GET_REACTIONS: &str = "get reactions from newcomers";
+
+/// The `missing power` line for the log room.
+fn missing_detail(missing: &[&str]) -> String {
+    let fix = if missing.contains(&GET_REACTIONS) { "; `mute <room> on` lets newcomers react" } else { "" };
+    format!("the bot cannot {}; raise its power level{fix}", missing.join(", "))
 }
 
 /// Bot permissions in a room, to report changes once.
@@ -404,6 +446,10 @@ struct Powers {
     ban: bool,
     redact: bool,
     send: bool,
+    /// The bot can give voice, or the room is not muted.
+    voice: bool,
+    /// Newcomers can send reactions.
+    reactions: bool,
 }
 
 impl Powers {
@@ -423,6 +469,14 @@ impl Powers {
         if !self.send && policy.notify {
             missing.push("send messages");
         }
+        if policy.mode == Mode::React {
+            if !self.voice {
+                missing.push(CHANGE_LEVELS);
+            }
+            if !self.reactions {
+                missing.push(GET_REACTIONS);
+            }
+        }
         missing
     }
 
@@ -432,9 +486,23 @@ impl Powers {
             "kick" => self.kick,
             "ban" => self.ban,
             "redact" => self.redact,
+            CHANGE_LEVELS => self.voice,
+            GET_REACTIONS => self.reactions,
             _ => self.send,
         }
     }
+}
+
+/// Giving voice in one room: the users wait in the `voice_due` table.
+#[derive(Default)]
+struct VoiceState {
+    /// The table is known to hold nobody for this room.
+    idle: bool,
+    /// A request is out; the next one waits for its result.
+    sending: bool,
+    /// Failures in a row, and when to try again.
+    failures: u32,
+    retry_at: Option<Instant>,
 }
 
 /// A watched room's policy, and the per-room overrides that `set` stored for it.
@@ -472,6 +540,13 @@ struct RoomState {
     queue: Option<ChallengeQueue>,
     /// Users who answered, waiting for the pass message.
     welcome: Option<ChallengeQueue>,
+    /// Users exempted or auto-passed via another room, waiting for `cross_room_pass_template`.
+    cross_welcome: Option<ChallengeQueue<Option<OwnedRoomId>>>,
+    /// When each user was last queued for a cross-room greeting, to throttle leave/rejoin spam.
+    cross_greeted: HashMap<OwnedUserId, Instant>,
+    voice: VoiceState,
+    /// Newcomers cannot post until they have voice (`levels::is_muted`).
+    muted: bool,
     powers: Option<Powers>,
     power_detail: Option<PowerDetail>,
     /// What the last power report said the bot lacks, to tell when it is back.
@@ -1389,12 +1464,19 @@ impl Engine {
             .entries_in(room)
             .filter(|(_, e)| {
                 let x = &e.p.extra;
-                e.p.left_at.is_none() && !x.overflow && x.fail_reason.is_none() && e.p.challenge_event_id.is_none()
+                e.p.left_at.is_none()
+                    && !x.overflow
+                    && e.p.challenge_event_id.is_none()
+                    && (x.fail_reason.is_none()
+                        || (e.phase == Phase::Verifying
+                            && x.fail_reason.as_deref().is_some_and(|r| r.starts_with(TIMED_OUT))))
             })
             .map(|(k, _)| k.clone())
             .collect();
         for key in keys {
             if let Some(e) = self.entries.get_mut(&key) {
+                e.phase = Phase::Idle;
+                e.p.extra.fail_reason = None;
                 e.p.extra.challenge_retries = 0;
             }
             self.reschedule(&key, deadline);
@@ -1441,8 +1523,7 @@ impl Engine {
         let missing = powers.missing(&self.policy(room));
         let before = std::mem::replace(&mut self.room_mut(room).missing, missing.clone());
         if missing.iter().any(|m| !before.contains(m)) {
-            let detail = format!("the bot cannot {}; raise its power level", missing.join(", "));
-            self.audit_record(Level::Error, "missing power", Some(room), None, &detail);
+            self.audit_record(Level::Error, "missing power", Some(room), None, &missing_detail(&missing));
         }
     }
 
@@ -1477,6 +1558,7 @@ impl Engine {
             load_confs(&cfg, &self.store).map_err(|e| format!("database error: {e}"))?;
         // One transaction: dropping rooms is one commit, and a failed write undoes all of it.
         self.begin_tx();
+        let voice_before = self.rooms_giving_voice();
         for room in &shadowed {
             self.try_write(|s| s.remove_watched(room));
         }
@@ -1555,6 +1637,9 @@ impl Engine {
         }
         self.load_added_rows(&added);
         self.audit.set_room(self.cfg.bot.log_room.clone());
+        if let Some(warning) = self.voice_lost(&voice_before) {
+            self.audit_record(Level::Warn, "mute", None, None, &warning);
+        }
 
         for room in added {
             let st = self.room_mut(&room);
@@ -1660,11 +1745,22 @@ impl Engine {
             wake = wake.min(Duration::from_millis(until));
         }
         let window = self.batch_window();
-        for q in self.rooms.values().flat_map(|st| st.queue.iter().chain(st.welcome.iter())) {
-            wake = wake.min((q.since + window).saturating_duration_since(Instant::now()));
+        for st in self.rooms.values() {
+            for since in st
+                .queue
+                .iter()
+                .map(|q| q.since)
+                .chain(st.welcome.iter().map(|q| q.since))
+                .chain(st.cross_welcome.iter().map(|q| q.since))
+            {
+                wake = wake.min((since + window).saturating_duration_since(Instant::now()));
+            }
         }
         for t in self.toggles.values() {
             wake = wake.min(Duration::from_millis(u64::try_from(t.at - now).unwrap_or(0)));
+        }
+        for t in self.rooms.values().filter_map(|st| st.voice.retry_at) {
+            wake = wake.min(t.saturating_duration_since(Instant::now()));
         }
         if let Some(t) = self.scan_due {
             wake = wake.min(t.saturating_duration_since(Instant::now()));
@@ -1744,6 +1840,7 @@ impl Engine {
             return;
         }
         self.flush_challenges();
+        self.flush_voice();
         self.fix_nicks();
         self.run_toggles(now);
         self.daily_summary(now);
@@ -1921,15 +2018,13 @@ impl Engine {
         let seen_rooms: Vec<OwnedRoomId> = batch
             .events
             .iter()
-            .map(|ev| match ev {
-                Ev::Member(m) => m.room.clone(),
-                Ev::Message(m) => m.room.clone(),
-                Ev::PowerLevels { room }
-                | Ev::JoinRules { room }
-                | Ev::Gap { room }
-                | Ev::Invited { room, .. }
-                | Ev::BotLeft { room }
-                | Ev::Tombstone { room, .. } => room.clone(),
+            .filter_map(|ev| match ev {
+                Ev::Member(m) => Some(m.room.clone()),
+                Ev::Message(m) => Some(m.room.clone()),
+                Ev::PowerLevels { room } | Ev::JoinRules { room } | Ev::Gap { room } | Ev::Tombstone { room, .. } => {
+                    Some(room.clone())
+                }
+                Ev::Invited { .. } | Ev::BotLeft { .. } => None,
             })
             .collect();
         let mut left_rooms = HashSet::new();
@@ -2016,6 +2111,8 @@ impl Engine {
             Outgoing::Invite { room, accept } => self.actions.answer_invite(room, accept),
             Outgoing::Join { room, via } => self.actions.join(room, via),
             Outgoing::SetNick { room, nick } => self.actions.set_nick(room, nick),
+            Outgoing::GiveVoice { room, users } => self.actions.give_voice(room, users),
+            Outgoing::SetMute { room, on, reply_room } => self.actions.set_mute(room, on, reply_room),
             Outgoing::Audit(line) => self.audit.post(line),
         }
     }
@@ -2240,6 +2337,9 @@ impl Engine {
                     if let Some(q) = st.welcome.as_mut() {
                         q.drop_user(&ev.user);
                     }
+                    if let Some(q) = st.cross_welcome.as_mut() {
+                        q.drop_user(&ev.user);
+                    }
                 }
                 let by_bot = ev.sender == self.bot;
                 let banned = ev.membership == Membership::Ban;
@@ -2248,6 +2348,11 @@ impl Engine {
                 let removal =
                     banned || !matches!(ev.prev, Some(Membership::Ban | Membership::Invite | Membership::Knock));
                 let key = (ev.room.clone(), ev.user.clone());
+                if banned {
+                    // Rooms with `cross_room_pass` must not trust a pass from a room that banned the user.
+                    self.write(|s| s.remove_passed(&key.0, &key.1).map(drop));
+                    self.write(|s| s.remove_voice_due(&key.0, &key.1));
+                }
                 self.on_leave(&key, by_bot, by_user, banned);
                 // Same rule as the `kick`/`ban` commands: the remover needs the redact level.
                 // `redact_on_removal` first: `may_redact` may read power levels from the store.
@@ -2287,10 +2392,23 @@ impl Engine {
             return;
         }
 
-        let facts = self.join_facts(&ev, &policy).await;
+        let (facts, from_room) = self.join_facts(&ev, &policy).await;
         if let Some(x) = policy::exemption(&policy, &facts) {
-            if facts.passed_before {
+            if x == policy::Exemption::PassedElsewhere {
+                // `from_room` is `None` only when `passed_rooms` failed (already audited as "not checked").
+                if let Some(src) = from_room {
+                    let detail = format!("already passed in {}", self.room_display(&src));
+                    self.audit_record(Level::Info, "passed elsewhere", Some(&ev.room), Some(&ev.user), &detail);
+                    if policy.cross_room_pass_template.is_some() && !self.cfg.dry(&policy) {
+                        self.queue_cross_welcome(&ev.room, &ev.user, Some(src));
+                    }
+                }
+            } else if facts.passed_before {
                 self.record_passed(&ev.room, &ev.user, now);
+            }
+            // Room creators have unlimited power and may not be given a level.
+            if !facts.power.at_least(levels::VOICE_LEVEL) {
+                self.queue_voice(&ev.room, &ev.user);
             }
             tracing::debug!(room = %ev.room, user = %ev.user, reason = x.as_str(), "joiner exempt");
             return;
@@ -2401,18 +2519,17 @@ impl Engine {
         if overflow && !std::mem::replace(&mut self.room_mut(&ev.room).overflowing, true) {
             self.alert_raid(&ev.room, in_room);
         }
-        let code = if policy.mode == Mode::Code {
-            match text::new_code() {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    // Fail closed: a code row with no code cannot pass.
-                    tracing::error!(error = %e, "OS random source failed");
-                    None
-                }
-            }
-        } else {
-            None
+        let code = match policy.mode {
+            Mode::Code => Some(text::new_code()),
+            // The emoji's name, kept with the user: a change of the setting is for later joiners.
+            Mode::React => Some(match policy.emoji.as_deref().and_then(text::emoji_name) {
+                Some(name) => Ok(name.to_owned()),
+                None => text::new_emoji(),
+            }),
+            _ => None,
         };
+        // Fail closed: a row with no code cannot pass.
+        let code = code.and_then(|c| c.inspect_err(|e| tracing::error!(error = %e, "OS random source failed")).ok());
         self.scan_check |= ev.from_gap;
         let p = Pending {
             room: ev.room.clone(),
@@ -2468,7 +2585,7 @@ impl Engine {
         );
     }
 
-    async fn join_facts(&mut self, ev: &MemberEv, policy: &Policy) -> JoinFacts {
+    async fn join_facts(&mut self, ev: &MemberEv, policy: &Policy) -> (JoinFacts, Option<OwnedRoomId>) {
         // A read error must not challenge someone who is exempt or passed before:
         // fail open, and say so.
         let (manually_exempt, e1) = self.db_or_true(self.store.is_exempt(&ev.room, &ev.user));
@@ -2477,7 +2594,30 @@ impl Engine {
         } else {
             (false, false)
         };
-        if e1 || e2 {
+        let is_admin = self.cfg.is_admin(&ev.user);
+        let allowlisted = policy.allowlisted(&ev.user);
+        let (passed_elsewhere, from_room, e3) = if policy.cross_room_pass == config::CrossRoomPass::Off
+            || is_admin
+            || allowlisted
+            || manually_exempt
+            || passed_before
+        {
+            (false, None, false)
+        } else {
+            match self.store.passed_rooms(&ev.user) {
+                Ok(rooms) => {
+                    let found =
+                        rooms.into_iter().find(|src| self.is_watched(src) && policy.trusts_pass_from(&ev.room, src));
+                    (found.is_some(), found, false)
+                }
+                Err(e) => {
+                    self.record_db_err(&e);
+                    self.check_tx(&e);
+                    (true, None, true)
+                }
+            }
+        };
+        if e1 || e2 || e3 {
             self.audit_record(
                 Level::Error,
                 "not checked",
@@ -2502,21 +2642,25 @@ impl Engine {
         let inviter_trusted = match (&ev.prev_sender, ev.prev) {
             (Some(inviter), Some(Membership::Invite)) if *inviter != ev.user => {
                 match self.power_of(&ev.room, inviter).await {
-                    Ok(p) => p.exceeds(policy.exempt_power_above),
+                    Ok(p) => p.exceeds(policy.exempt_above()),
                     Err(_) => false,
                 }
             }
             _ => false,
         };
-        JoinFacts {
-            inviter_trusted,
-            power,
-            allowlisted: policy.allowlisted(&ev.user),
-            manually_exempt,
-            passed_before,
-            prev: ev.prev,
-            is_admin: self.cfg.is_admin(&ev.user),
-        }
+        (
+            JoinFacts {
+                inviter_trusted,
+                power,
+                allowlisted: policy.allowlisted(&ev.user),
+                manually_exempt,
+                passed_before,
+                passed_elsewhere,
+                prev: ev.prev,
+                is_admin: self.cfg.is_admin(&ev.user),
+            },
+            from_room,
+        )
     }
 
     async fn power_of(&mut self, room: &RoomId, user: &UserId) -> Result<UserPower, String> {
@@ -2775,12 +2919,16 @@ impl Engine {
             (None, None) => None,
         };
         let Some(pl) = pl_opt else { return };
+        let muted = levels::is_muted(&pl);
         let now_powers = Powers {
             kick: pl.user_can_kick(&self.bot),
             ban: pl.user_can_ban(&self.bot),
             redact: pl.user_can_redact_event_of_other(&self.bot),
             send: pl.user_can_send_message(&self.bot, MessageLikeEventType::RoomMessage),
+            voice: !muted || pl.user_can_send_state(&self.bot, StateEventType::RoomPowerLevels),
+            reactions: levels::can_react(&pl),
         };
+        self.room_mut(room).muted = muted;
         let detail = PowerDetail::from_levels(&pl, &self.bot);
         self.room_mut(room).power_detail = Some(detail);
         let policy = self.policy(room);
@@ -2796,16 +2944,20 @@ impl Engine {
                     self.audit_record(Level::Info, "powers ok", Some(room), None, &detail);
                 }
             } else if missing != before {
-                self.audit_record(
-                    Level::Error,
-                    "missing power",
-                    Some(room),
-                    None,
-                    &format!("the bot cannot {}; raise its power level", missing.join(", ")),
-                );
+                self.audit_record(Level::Error, "missing power", Some(room), None, &missing_detail(&missing));
             }
         }
-        self.pass_promoted(room, policy.exempt_power_above, |u| user_power(&pl, u));
+        if now_powers.ban {
+            let cleared: Vec<Key> =
+                self.entries_in(room).filter(|(_, e)| e.p.extra.cannot_ban).map(|(k, _)| k.clone()).collect();
+            for key in cleared {
+                if let Some(e) = self.entries.get_mut(&key) {
+                    e.p.extra.cannot_ban = false;
+                }
+                self.save(&key);
+            }
+        }
+        self.pass_promoted(room, policy.exempt_above(), |u| user_power(&pl, u));
     }
 
     /// Pass every pending user whose power is now above `above`, whatever step
@@ -2818,7 +2970,7 @@ impl Engine {
             .map(|(k, _)| k.clone())
             .collect();
         for key in promoted {
-            self.finish(&key, Resolution::Passed("was given power".into()));
+            self.finish(&key, Resolution::Passed(PassedBy::Promoted));
         }
     }
 
@@ -2931,7 +3083,8 @@ impl Engine {
         // Nobody can be removed from here now; drop them rather than fail one by one.
         // Nothing can be redacted either. The raid episode ends without a "raid over".
         let st = self.room_mut(room);
-        st.powers = Some(Powers { kick: false, ban: false, redact: false, send: false });
+        st.powers =
+            Some(Powers { kick: false, ban: false, redact: false, send: false, voice: false, reactions: false });
         st.overflowing = false;
         let keys: Vec<Key> = self.entries_in(room).map(|(k, _)| k.clone()).collect();
         let dropped = keys.iter().filter(|k| self.entries[*k].p.left_at.is_none()).count();
@@ -2955,13 +3108,12 @@ impl Engine {
 
         let in_watched = self.is_watched(&ev.room);
         let in_control = self.cfg.bot.is_control_room(&ev.room);
+        let in_watched_only = in_watched && !in_control;
 
         let parsed = if ev.is_text() {
-            ev.body
-                .as_deref()
-                .map(str::trim_start)
-                .filter(|b| b.starts_with(&self.cfg.bot.command_prefix))
-                .and_then(|b| commands::parse(b, &self.cfg.bot.command_prefix, &self.cfg.room_names()))
+            ev.body.as_deref().map(str::trim_start).filter(|b| b.starts_with(&self.cfg.bot.command_prefix)).and_then(
+                |b| commands::parse_in(b, &self.cfg.bot.command_prefix, &self.cfg.room_names(), in_watched_only),
+            )
         } else {
             None
         };
@@ -3024,7 +3176,7 @@ impl Engine {
             return;
         }
         let sent = policy.redact_on_removal && e.p.extra.add_sent(m.event_id.clone());
-        let captcha = matches!(e.p.mode, Mode::Phrase | Mode::Code);
+        let captcha = matches!(e.p.mode, Mode::Phrase | Mode::Code | Mode::React);
         let mut outcome = policy::on_message(&mut e.p, &policy, m);
         if matches!(outcome, Outcome::Attempt { .. } | Outcome::Ignored)
             && m.is_text()
@@ -3085,7 +3237,7 @@ impl Engine {
                 let ts = if source == Source::Live { policy::clamp_ts(m.ts, self.last_sync_at, now) } else { m.ts };
                 let dur = ts.clamp(e.p.joined_at, now.max(e.p.joined_at)) - e.p.joined_at;
                 self.write(|s| s.record_stat(now, &key.0, html_report::pass_time_kind(dur)));
-                self.finish(key, Resolution::Passed("answered".into()));
+                self.finish(key, Resolution::Passed(PassedBy::Answered));
             }
         }
     }
@@ -3132,12 +3284,10 @@ impl Engine {
                 return;
             }
             let keep_until = left_at.max(e.p.deadline).saturating_add(TOMBSTONE_MS);
-            if now < keep_until && !e.p.extra.expired {
-                e.p.extra.expired = true;
-                self.reschedule(key, keep_until);
-            } else if now >= keep_until {
+            if now >= keep_until {
                 self.finish(key, Resolution::Dropped("left before the deadline"));
             } else {
+                e.p.extra.expired = true;
                 self.reschedule(key, keep_until);
             }
             return;
@@ -3365,6 +3515,8 @@ impl Engine {
                 self.on_moderated(&room, &user, ban, &reply_room, result);
             }
             ActionResult::NickSet { room, nick, result } => self.on_nick_set(&room, nick.as_deref(), result),
+            ActionResult::VoiceGiven { room, users, result } => self.on_voice_given(&room, &users, result),
+            ActionResult::MuteSet { room, on, reply_room, result } => self.on_mute_set(&room, on, &reply_room, result),
         }
     }
 
@@ -3634,12 +3786,17 @@ impl Engine {
     fn on_challenge_sent(&mut self, room: OwnedRoomId, users: Vec<Notified>, event_id: Option<OwnedEventId>, now: i64) {
         let Some(event_id) = event_id else {
             self.audit_record(Level::Warn, "notice failed", Some(&room), None, "could not post the challenge");
+            let policy = self.policy(&room);
+            if !self.is_watched(&room) || !policy.enabled || !policy.notify || self.cfg.dry(&policy) {
+                return;
+            }
             for (user, join) in users {
                 let key = (room.clone(), user);
                 if let Some(e) = self.entries.get_mut(&key)
                     && e.p.join_event_id == join
                     && e.p.left_at.is_none()
                     && e.p.challenge_event_id.is_none()
+                    && !e.p.extra.overflow
                     && e.p.extra.challenge_retries < MAX_CHALLENGE_RETRIES
                 {
                     e.p.extra.challenge_retries += 1;
@@ -3676,23 +3833,39 @@ impl Engine {
         let policy = self.policy(&key.0);
         let now = now_ms();
         match &how {
-            Resolution::Passed(why) => {
-                if policy.remember_passed {
+            Resolution::Passed(by) => {
+                // An exemption is its own record: `unexempt` must end it, and it holds in this room only.
+                let remember = policy.remember_passed && !matches!(by, PassedBy::Exempted(_));
+                if remember {
                     self.record_passed(&key.0, &key.1, now);
                 }
                 let dur = now.saturating_sub(e.p.joined_at);
-                let detail = if why == "answered" {
-                    let elapsed = Human(Duration::from_millis(u64::try_from(dur).unwrap_or(0)));
-                    format!("answered in {elapsed} (mode {})", e.p.mode.as_str())
-                } else {
-                    why.clone()
+                let detail = match by {
+                    PassedBy::Answered => {
+                        let elapsed = Human(Duration::from_millis(u64::try_from(dur).unwrap_or(0)));
+                        format!("answered in {elapsed} (mode {})", e.p.mode.as_str())
+                    }
+                    PassedBy::Promoted => "was given power".to_owned(),
+                    PassedBy::LetIn(actor) => format!("let in by {actor}"),
+                    PassedBy::Exempted(actor) => format!("exempted by {actor}"),
                 };
                 self.write(|s| s.record_stat(now, &key.0, "passed"));
                 self.audit_record(Level::Info, "passed", Some(&key.0), Some(&key.1), &detail);
                 // Only someone who answered is welcomed; a moderator's pass needs no message.
-                if why == "answered" && policy.pass_template.is_some() && !self.cfg.dry(&policy) {
+                if matches!(by, PassedBy::Answered) && policy.pass_template.is_some() && !self.cfg.dry(&policy) {
                     let st = self.room_mut(&key.0);
-                    st.welcome.get_or_insert_with(|| ChallengeQueue::new(Vec::new())).push(key.1.clone());
+                    st.welcome.get_or_insert_with(|| ChallengeQueue::from_users(Vec::new())).push(key.1.clone(), ());
+                }
+                if remember {
+                    self.propagate_pass(&key.0, &key.1);
+                }
+            }
+            Resolution::PassedElsewhere { from_room } => {
+                let detail = format!("passed in {}", self.room_display(from_room));
+                self.write(|s| s.record_stat(now, &key.0, "passed"));
+                self.audit_record(Level::Info, "passed", Some(&key.0), Some(&key.1), &detail);
+                if policy.cross_room_pass_template.is_some() && !self.cfg.dry(&policy) {
+                    self.queue_cross_welcome(&key.0, &key.1, Some(from_room.clone()));
                 }
             }
             Resolution::Removed { banned } => {
@@ -3716,6 +3889,9 @@ impl Engine {
             Resolution::Dropped(why) => tracing::debug!(room = %key.0, user = %key.1, why, "dropped pending"),
             Resolution::Unwatched => tracing::debug!(room = %key.0, user = %key.1, "dropped pending, room not watched"),
         }
+        if matches!(how, Resolution::Passed(_) | Resolution::PassedElsewhere { .. }) {
+            self.queue_voice(&key.0, &key.1);
+        }
         self.dequeue_challenge(key);
         // The row keeps its notice and replies for a room that returns.
         if self.cfg.dry(&policy) || matches!(how, Resolution::Unwatched) {
@@ -3731,6 +3907,108 @@ impl Engine {
         {
             self.redact_challenge_if_unused(&key.0, c);
         }
+    }
+
+    /// Give a user who passed voice. The table keeps them until it is done, across restarts;
+    /// `levels::add_voice` leaves the room alone when it is not muted.
+    fn queue_voice(&mut self, room: &RoomId, user: &UserId) {
+        let policy = self.policy(room);
+        if policy.mode != Mode::React || self.cfg.dry(&policy) {
+            return;
+        }
+        self.write(|s| s.add_voice_due(room, user));
+        self.room_mut(room).voice.idle = false;
+    }
+
+    /// Send one voice request per room for everyone waiting there. Those who pass while it
+    /// is out go in the next one, so a raid costs few state events.
+    fn flush_voice(&mut self) {
+        // In every room: a past time left in one that is no longer in mode react would keep
+        // `next_wake` at zero.
+        let now = Instant::now();
+        for st in self.rooms.values_mut() {
+            st.voice.retry_at = st.voice.retry_at.filter(|t| *t > now);
+        }
+        let ready: Vec<OwnedRoomId> = self
+            .rooms
+            .iter()
+            .filter(|(_, st)| !st.voice.idle && !st.voice.sending && st.voice.retry_at.is_none())
+            .filter(|(_, st)| {
+                st.conf.as_ref().is_some_and(|c| c.policy.mode == Mode::React && !self.cfg.dry(&c.policy))
+            })
+            .map(|(r, _)| r.clone())
+            .collect();
+        for room in ready {
+            let Some(users) = self.try_write(|s| s.voice_due(&room)) else { return };
+            let voice = &mut self.room_mut(&room).voice;
+            voice.idle = users.is_empty();
+            voice.sending = !users.is_empty();
+            if !users.is_empty() {
+                self.send(Outgoing::GiveVoice { room, users });
+            }
+        }
+    }
+
+    /// A failure keeps the users and is tried again until it works: they cannot post without
+    /// voice. The first failure in a row goes to the log room.
+    fn on_voice_given(&mut self, room: &RoomId, users: &[OwnedUserId], result: Result<Vec<OwnedUserId>, Failure>) {
+        const NAMED: usize = 10;
+        let voice = &mut self.room_mut(room).voice;
+        voice.sending = false;
+        let (why, wait_ms) = match result {
+            Ok(given) => {
+                voice.failures = 0;
+                for user in users {
+                    self.write(|s| s.remove_voice_due(room, user));
+                }
+                if !given.is_empty() {
+                    let mut names = given.iter().take(NAMED).map(|u| u.as_str()).collect::<Vec<_>>().join(", ");
+                    if given.len() > NAMED {
+                        let _ = write!(names, " and {} more", given.len() - NAMED);
+                    }
+                    self.audit_record(Level::Info, "voice", Some(room), None, &format!("given to {names}"));
+                }
+                return;
+            }
+            Err(Failure::RateLimited { retry_after_ms }) => {
+                ("rate limited".to_owned(), policy::retry_wait_ms(retry_after_ms))
+            }
+            Err(Failure::Permanent(why) | Failure::Transient { why, .. }) => {
+                (why, u64::try_from(policy::backoff_ms(voice.failures)).unwrap_or(0))
+            }
+        };
+        voice.failures = voice.failures.saturating_add(1);
+        voice.retry_at = Some(Instant::now() + Duration::from_millis(wait_ms));
+        let first = voice.failures == 1;
+        tracing::warn!(room = %room, error = %why, "giving voice failed");
+        if first {
+            let detail =
+                format!("could not give voice to {} user(s), who cannot post; trying again: {why}", users.len());
+            self.audit_record(Level::Error, "voice", Some(room), None, &detail);
+        }
+    }
+
+    /// The `mute` command's request came back: answered where the command came from.
+    fn on_mute_set(&mut self, room: &RoomId, on: bool, reply_room: &RoomId, result: Result<bool, Failure>) {
+        let state = if on { "muted until they pass" } else { "not muted" };
+        let (level, detail) = match result {
+            Ok(true) => (Level::Info, format!("newcomers are now {state}")),
+            Ok(false) => (Level::Info, format!("newcomers were already {state}")),
+            Err(Failure::Permanent(why) | Failure::Transient { why, .. }) => {
+                (Level::Error, format!("the power levels were not changed: {why}"))
+            }
+            Err(Failure::RateLimited { .. }) => {
+                (Level::Error, "the power levels were not changed: rate limited; try again".to_owned())
+            }
+        };
+        self.audit_record(level, "mute", Some(room), None, &detail);
+        let reply = format!("mute in {}: {}", self.room_display(room), text::truncate(&detail, MAX_ERROR_REPLY));
+        self.notice(reply_room.to_owned(), reply, None);
+    }
+
+    /// The built-in notice of a mode in this room.
+    fn builtin_notice(&self, room: &RoomId, mode: Mode) -> &'static str {
+        default_template(mode, self.rooms.get(room).is_some_and(|st| st.muted))
     }
 
     /// Redact a challenge notice once no entry (tombstones included: a rejoiner may
@@ -3762,7 +4040,55 @@ impl Engine {
     }
 
     fn queue_challenge(&mut self, key: &Key) {
-        self.room_mut(&key.0).queue.get_or_insert_with(|| ChallengeQueue::new(Vec::new())).push(key.1.clone());
+        self.room_mut(&key.0)
+            .queue
+            .get_or_insert_with(|| ChallengeQueue::from_users(Vec::new()))
+            .push(key.1.clone(), ());
+    }
+
+    fn queue_cross_welcome(&mut self, room: &RoomId, user: &UserId, from_room: Option<OwnedRoomId>) {
+        let cooldown = Duration::from_millis(u64::try_from(RENOTIFY_MS).unwrap_or(600_000));
+        let now = Instant::now();
+        let st = self.room_mut(room);
+        if st.cross_greeted.get(user).is_some_and(|at| now.saturating_duration_since(*at) < cooldown) {
+            return;
+        }
+        st.cross_greeted.retain(|_, at| now.saturating_duration_since(*at) < cooldown);
+        if st.cross_greeted.len() >= MAX_CROSS_GREETED
+            && let Some(oldest) = st.cross_greeted.iter().min_by_key(|(_, at)| **at).map(|(u, _)| u.clone())
+        {
+            st.cross_greeted.remove(&oldest);
+        }
+        st.cross_greeted.insert(user.to_owned(), now);
+        st.cross_welcome.get_or_insert_with(|| ChallengeQueue::new(Vec::new())).push(user.to_owned(), from_room);
+    }
+
+    /// A pass releases the user in every room that trusts `source_room`, also after a timeout
+    /// there, until the removal request is out.
+    fn propagate_pass(&mut self, source_room: &RoomId, user: &UserId) {
+        let targets: Vec<(OwnedRoomId, bool)> = self
+            .entries
+            .iter()
+            .filter(|((other_room, entry_user), e)| {
+                other_room != source_room
+                    && entry_user == user
+                    && e.phase != Phase::Removing
+                    && e.p.extra.fail_reason.as_deref().is_none_or(|r| r.starts_with(TIMED_OUT))
+                    && !e.p.extra.overflow
+                    && !e.p.extra.force_ban
+                    && self.is_watched(other_room)
+                    && self.policy(other_room).trusts_pass_from(other_room, source_room)
+            })
+            .map(|((other_room, _), e)| (other_room.clone(), e.p.left_at.is_some()))
+            .collect();
+        for (other_room, is_tombstone) in targets {
+            let other_key = (other_room, user.to_owned());
+            if is_tombstone {
+                self.finish_removed_or_dropped(&other_key, "passed in another room");
+            } else {
+                self.finish(&other_key, Resolution::PassedElsewhere { from_room: source_room.to_owned() });
+            }
+        }
     }
 
     /// Record a command's event ID; false if it was already handled or the ID could not be
@@ -3798,8 +4124,8 @@ impl Engine {
             let users = q.into_users();
             let policy = self.policy(&room);
             self.extend_deferred(&room, &deferred, ms(waited), ms(policy.timeout), now);
-            // Dry run: the join line already said that no notice goes out.
-            if self.cfg.dry(&policy) {
+            // Disabled, unwatched, notify off, or dry run: nothing goes out.
+            if !self.is_watched(&room) || !policy.enabled || !policy.notify || self.cfg.dry(&policy) {
                 continue;
             }
             let (sends, later) = self.plan_notices(&room, &users, &policy, now, batch_window_ms);
@@ -3807,12 +4133,13 @@ impl Engine {
                 self.send(Outgoing::Challenge { room: room.clone(), body, html, users, mention });
             }
             if !later.is_empty() {
-                let mut q = ChallengeQueue::new(later.clone());
+                let mut q = ChallengeQueue::from_users(later.clone());
                 q.deferred = later;
                 self.room_mut(&room).queue = Some(q);
             }
         }
         self.flush_welcomes(window);
+        self.flush_cross_welcomes(window);
     }
 
     /// Post the pass messages that waited a batch window: one per `CHALLENGE_CHUNK` users,
@@ -3845,14 +4172,75 @@ impl Engine {
             }
             let later = rest.to_vec();
             if !later.is_empty() {
-                self.room_mut(&room).welcome = Some(ChallengeQueue::new(later));
+                self.room_mut(&room).welcome = Some(ChallengeQueue::from_users(later));
+            }
+        }
+    }
+
+    fn flush_cross_welcomes(&mut self, window: Duration) {
+        let due: Vec<OwnedRoomId> = self
+            .rooms
+            .iter()
+            .filter(|(_, st)| st.cross_welcome.as_ref().is_some_and(|q| q.since.elapsed() >= window))
+            .map(|(r, _)| r.clone())
+            .collect();
+        for room in due {
+            let Some(q) = self.room_mut(&room).cross_welcome.take() else { continue };
+            let entries = q.into_entries();
+            let policy = self.policy(&room);
+            let Some(template) = policy
+                .cross_room_pass_template
+                .as_deref()
+                .filter(|_| self.is_watched(&room) && policy.cross_room_pass != config::CrossRoomPass::Off)
+            else {
+                continue;
+            };
+            if self.cfg.dry(&policy) {
+                continue;
+            }
+            let by_source = template.contains("{from_room}");
+            let groups: Vec<(Option<OwnedRoomId>, Vec<OwnedUserId>)> = if by_source {
+                let mut groups: Vec<(Option<OwnedRoomId>, Vec<OwnedUserId>)> = Vec::new();
+                for (u, src) in entries {
+                    if let Some((_, users)) = groups.iter_mut().find(|(k, _)| *k == src) {
+                        users.push(u);
+                    } else {
+                        groups.push((src, vec![u]));
+                    }
+                }
+                groups
+            } else {
+                vec![(None, entries.into_iter().map(|(u, _)| u).collect())]
+            };
+            let mut sent = 0usize;
+            let mut later: Vec<(OwnedUserId, Option<OwnedRoomId>)> = Vec::new();
+            for (src, users) in groups {
+                let from_label = if by_source {
+                    src.as_deref()
+                        .map_or_else(|| "another room".to_owned(), |s| report::one_line(&self.room_display(s), 80))
+                } else {
+                    String::new()
+                };
+                let mut rest = users.as_slice();
+                while !rest.is_empty() && sent < MAX_WELCOMES_PER_WINDOW {
+                    let (chunk, tail) = rest.split_at(cross_welcome_chunk_len(template, &from_label, rest));
+                    rest = tail;
+                    let (body, html) = render_cross_welcome_batch(template, &from_label, chunk);
+                    self.send(Outgoing::Welcome { room: room.clone(), body, html, users: chunk.to_vec() });
+                    sent += 1;
+                }
+                later.extend(rest.iter().map(|u| (u.clone(), src.clone())));
+            }
+            if !later.is_empty() {
+                self.room_mut(&room).cross_welcome = Some(ChallengeQueue::new(later));
             }
         }
     }
 
     /// The notices for the users of one room whose challenge is due, and the code users
     /// whose notice waits for the next window. Many joiners in mode any, count or phrase
-    /// share one generic notice; codes are per user, so those notices name them.
+    /// share one generic notice; codes are per user, so those notices name them. In mode
+    /// react each user gets a notice of their own, unless more wait than one window can post.
     fn plan_notices(
         &self,
         room: &RoomId,
@@ -3879,7 +4267,7 @@ impl Engine {
                 named.extend(group);
             }
         }
-        named.extend(live.iter().copied().filter(|e| e.p.mode == Mode::Code));
+        named.extend(live.iter().copied().filter(|e| matches!(e.p.mode, Mode::Code | Mode::React)));
         // Codes are per user, so those notices must name them; bound how many go out.
         let rendered: Vec<(&Entry, String, String)> = named
             .iter()
@@ -3887,13 +4275,14 @@ impl Engine {
                 let left_ms = e.time_left_ms(now, batch_window_ms);
                 let left = Duration::from_secs(left_ms.div_ceil(1000)).max(Duration::from_secs(1));
                 let left_str = Human(left).to_string();
-                let template = policy.notice_template.as_deref().unwrap_or_else(|| default_template(e.p.mode));
+                let builtin = self.builtin_notice(room, e.p.mode);
+                let template = policy.notice_template.as_deref().unwrap_or(builtin);
                 let phrase = e.p.extra.phrase.as_deref().or(policy.phrase.as_deref()).unwrap_or("");
                 let code = e.p.code.as_deref().unwrap_or("(unavailable)");
                 let plain = text::render(template, e.p.user.as_str(), code, &left_str, phrase, e.p.required);
                 let html = render_challenge_html(
                     policy.notice_template.as_deref(),
-                    e.p.mode,
+                    builtin,
                     e.p.user.as_str(),
                     e.p.code.as_deref(),
                     &left_str,
@@ -3903,13 +4292,16 @@ impl Engine {
                 (*e, plain, html)
             })
             .collect();
+        let own_notice = named.iter().filter(|e| e.p.mode == Mode::React).count() <= MAX_CODE_NOTICES_PER_WINDOW;
         let mut later = Vec::new();
         let mut code_notices = 0;
         let mut rest = rendered.as_slice();
         while !rest.is_empty() {
-            let (chunk, tail) = rest.split_at(notice_chunk_len(rest));
+            let alone = |r: &(&Entry, String, String)| own_notice && r.0.p.mode == Mode::React;
+            let shared = rest.iter().position(alone).unwrap_or(rest.len());
+            let (chunk, tail) = rest.split_at(notice_chunk_len(&rest[..shared]).max(1));
             rest = tail;
-            if chunk.iter().any(|(e, ..)| e.p.mode == Mode::Code) {
+            if chunk.iter().any(|(e, ..)| matches!(e.p.mode, Mode::Code | Mode::React)) {
                 if code_notices >= MAX_CODE_NOTICES_PER_WINDOW {
                     later.extend(chunk.iter().map(|(e, ..)| e.p.user.clone()));
                     continue;
@@ -4002,7 +4394,7 @@ fn group_notice(policy: &Policy, mode: Mode, left: &str, count: u32, phrase: Opt
 /// The notice as HTML. A built-in template is the plain one with its values emphasised.
 fn render_challenge_html(
     template: Option<&str>,
-    mode: Mode,
+    builtin: &str,
     user: &str,
     code: Option<&str>,
     timeout: &str,
@@ -4012,21 +4404,18 @@ fn render_challenge_html(
     use crate::audit::html_escape;
     let template = match template {
         Some(custom) => html_escape(custom),
-        None => default_template(mode)
+        None => builtin
             .replace("{timeout}", "<b>{timeout}</b>")
             .replace("{count}", "<b>{count}</b>")
             .replace("{phrase}", "<code>{phrase}</code>")
-            .replace("{code}", "<code><b>{code}</b></code>"),
+            .replace("{code}", "<code><b>{code}</b></code>")
+            .replace("{emoji}", "<b>{emoji}</b>"),
     };
     let code = html_escape(code.unwrap_or("(unavailable)"));
     text::render(&template, &html_escape(user), &code, &html_escape(timeout), &html_escape(phrase), count)
 }
 
-/// How many of `users` the next pass message names: up to `CHALLENGE_CHUNK`, fewer when
-/// the text would pass `MAX_WELCOME_BYTES`, never none.
-fn welcome_chunk_len(template: &str, users: &[OwnedUserId]) -> usize {
-    let per_user = template.matches("{user}").count();
-    let mut bytes = template.len();
+fn chunk_len_by_user(mut bytes: usize, per_user: usize, users: &[OwnedUserId]) -> usize {
     let mut n = 0;
     for u in users.iter().take(CHALLENGE_CHUNK) {
         bytes = bytes.saturating_add(per_user.saturating_mul(u.as_str().len() + 2));
@@ -4036,6 +4425,12 @@ fn welcome_chunk_len(template: &str, users: &[OwnedUserId]) -> usize {
         n += 1;
     }
     n.max(1).min(users.len())
+}
+
+/// How many of `users` the next pass message names: up to `CHALLENGE_CHUNK`, fewer when
+/// the text would pass `MAX_WELCOME_BYTES`, never none.
+fn welcome_chunk_len(template: &str, users: &[OwnedUserId]) -> usize {
+    chunk_len_by_user(template.len(), template.matches("{user}").count(), users)
 }
 
 /// How many of `rendered` (entry, plain line, HTML line) the next named notice holds: up to
@@ -4060,7 +4455,21 @@ fn render_welcome(template: &str, users: &[OwnedUserId]) -> (String, String) {
     (text::render_user(template, &names), text::render_user(&html_escape(template), &html_escape(&names)))
 }
 
-fn default_template(mode: Mode) -> &'static str {
+fn cross_welcome_chunk_len(template: &str, from_room: &str, users: &[OwnedUserId]) -> usize {
+    let base = template.len().saturating_add(template.matches("{from_room}").count().saturating_mul(from_room.len()));
+    chunk_len_by_user(base, template.matches("{user}").count(), users)
+}
+
+fn render_cross_welcome_batch(template: &str, from_room: &str, users: &[OwnedUserId]) -> (String, String) {
+    use crate::audit::html_escape;
+    let names = users.iter().map(|u| u.as_str()).collect::<Vec<_>>().join(", ");
+    (
+        text::render_cross_welcome(template, &names, from_room),
+        text::render_cross_welcome(&html_escape(template), &html_escape(&names), &html_escape(from_room)),
+    )
+}
+
+fn default_template(mode: Mode, muted: bool) -> &'static str {
     match mode {
         Mode::Any => "{user}: welcome! Please send a message within {timeout}, or you will be removed from the room.",
         Mode::Count => {
@@ -4068,6 +4477,12 @@ fn default_template(mode: Mode) -> &'static str {
         }
         Mode::Phrase => "{user}: welcome! To stay, send this exact message within {timeout}: {phrase}",
         Mode::Code => "{user}: welcome! To stay, send the code {code} within {timeout}.",
+        Mode::React if muted => {
+            "Welcome {user}, react to this message with the {emoji} emoji within {timeout} to be given voice, or you will be removed from the room."
+        }
+        Mode::React => {
+            "Welcome {user}, react to this message with the {emoji} emoji within {timeout}, or you will be removed from the room."
+        }
     }
 }
 

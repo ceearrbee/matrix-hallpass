@@ -9,8 +9,8 @@ scenario has its own bot account, state directory, rooms and users:
   limits), and the interactive `setup` wizard (driven through piped input).
 
 With E2E_RATELIMITS=default, Synapse keeps its default message, join and redaction
-limits and only the rate-limit scenarios run: a raid without and with the admin
-override_ratelimit call from the README.
+limits and only the rate-limit scenarios run: a raid in mode react, then one without and
+one with the admin override_ratelimit call from the README.
 
 Each check prints PASS or FAIL; measurements print as `[name] ...`. The exit status
 is the number of failures.
@@ -598,20 +598,22 @@ def admin_features(ctx):
     check("[features] clean exit", bot.stop() == 0)
 
 
-def raid(ctx, name, override=False, n=60, log_room=False):
+def raid(ctx, name, override=False, n=60, log_room=False, react=False):
     """n joiners at once, every third one talks. Returns kick lateness (s) past each deadline.
 
     log_room: the bot also posts its audit lines, which share the same rc_message budget.
+    react: mode react; a talker reacts to the notice that names them instead of posting.
     """
     timeout = 30
     bot = Bot(ctx, name)
-    if log_room:
-        bot.bot_extra = f'log_room = "{bot.room("log")}"'
+    log = bot.room("log") if log_room else None
+    if log:
+        bot.bot_extra = f'log_room = "{log}"'
     if override:
         ctx.admin.req("POST", f"/_synapse/admin/v1/users/{ctx.admin.q(bot.user)}/override_ratelimit",
                       {"messages_per_second": 0, "burst_count": 0})
     room = bot.room("room")
-    bot.write_config(f'timeout = "{timeout}s"\n' + room_toml(room))
+    bot.write_config(f'timeout = "{timeout}s"\n' + room_toml(room, **({"mode": "react", "emoji": "rocket"} if react else {})))
     users = ctx.users(name, n)
     bot.start()
     check(f"[{name}] bot joins", bool(bot_joined(ctx, bot, [room])) and bot.wait_synced())
@@ -620,9 +622,28 @@ def raid(ctx, name, override=False, n=60, log_room=False):
 
     def join(u):
         u.join(room)
-        if u.user in talkers:
+        if u.user in talkers and not react:
             u.send(room, "hello")
 
+    told = {}  # user -> time of the notice naming them, collected while running: a deleted notice loses its text
+    settled = threading.Event()
+
+    def answer_notices():
+        for e in notices(ctx.admin, room, bot.user):
+            for u in users:
+                if u.user not in told and u.user in e["content"].get("m.mentions", {}).get("user_ids", []):
+                    told[u.user] = e["origin_server_ts"] / 1000
+                    if u.user in talkers and ctx.admin.membership(room, u.user) == "join":
+                        u.send(room, None, "m.reaction", {"m.relates_to": {
+                            "rel_type": "m.annotation", "event_id": e["event_id"], "key": "\U0001F680"}})
+
+    def answer_until_settled():
+        while not settled.wait(1):
+            answer_notices()
+
+    answering = threading.Thread(target=answer_until_settled, daemon=True)
+    if react:
+        answering.start()
     with ThreadPoolExecutor(POOL) as ex:
         list(ex.map(join, users))
     t_joined = time.time() - t0
@@ -633,6 +654,9 @@ def raid(ctx, name, override=False, n=60, log_room=False):
     patience = 1200 if os.environ.get("E2E_RATELIMITS") == "default" and not override else 300
     wait_for(lambda: all(ctx.admin.membership(room, u) == "leave" for u in silent) or bot.proc.poll() is not None,
              timeout + patience, 3)
+    settled.set()
+    if react:
+        answering.join()
     evs = ctx.admin.timeline(room)
     joined_at = {}
     for e in evs:
@@ -640,13 +664,13 @@ def raid(ctx, name, override=False, n=60, log_room=False):
             joined_at.setdefault(e["state_key"], e["origin_server_ts"] / 1000)
     kicks = dict(bot_kicks(ctx.admin, room, bot.user))
     late = sorted(kicks[u] - (joined_at[u] + timeout) for u in kicks if u in joined_at)
-    log = bot.log()
-    r429 = len(re.findall(r"429|M_LIMIT_EXCEEDED|rate.?limit", log, re.I))
+    r429 = len(re.findall(r"429|M_LIMIT_EXCEEDED|rate.?limit", bot.log(), re.I))
     times = sorted(kicks.values())
     gap = max((b - a for a, b in zip(times, times[1:])), default=0.0)
-    # Every event the bot sent (notices, redactions, kicks) shares one rc_message budget
+    # Every event the bot sent (notices, redactions, kicks, log lines) shares one rc_message budget
     # (burst 10, then 0.2/s). Share of that allowance used from its first event to the last kick.
-    sent = sorted(e["origin_server_ts"] / 1000 for e in evs if e.get("sender") == bot.user
+    sent = sorted(e["origin_server_ts"] / 1000 for e in evs + (ctx.admin.timeline(log) if log else [])
+                  if e.get("sender") == bot.user
                   and not (e["type"] == "m.room.member" and e.get("state_key") == bot.user))
     used = [t for t in sent if times and t <= times[-1]]
     allowed = 10 + 0.2 * (used[-1] - used[0]) if len(used) > 1 else 1
@@ -663,6 +687,10 @@ def raid(ctx, name, override=False, n=60, log_room=False):
               gap_any < 20, f"{gap_any:.1f}s")
         check(f"[{name}] the rate-limit allowance is not left idle (>= 80% used)", use >= 0.8, f"{use:.0%}")
     check(f"[{name}] every silent joiner removed", set(silent) <= set(kicks), f"{len(set(silent) - set(kicks))} still in")
+    if react:
+        unwarned = {u for u, at in kicks.items() if told.get(u, at) >= at}
+        print(f"[{name}] {len(told)} of {n} named in a notice; {len(unwarned)} kicked without one", flush=True)
+        check(f"[{name}] nobody is kicked without a notice", not unwarned, f"{len(unwarned)}")
     check(f"[{name}] talkers stay", not (talkers & set(kicks)))
     check(f"[{name}] no crash", bot.proc.poll() is None, f"rc {bot.proc.returncode}")
     bot.stop()
@@ -780,6 +808,8 @@ def main():
 
     if os.environ.get("E2E_RATELIMITS") == "default":
         # The default-limits raid posts audit lines to a log room, which share the rc_message budget.
+        if want("react"):
+            raid(ctx, "raid-react", react=True, log_room=True)
         base = raid(ctx, "raid-limited", log_room=True) if want("raid") else None
         over = raid(ctx, "raid-override", override=True) if want("raid") else None
         if base:

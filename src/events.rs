@@ -76,6 +76,8 @@ pub struct MessageEv {
     pub body: Option<String>,
     pub is_edit: bool,
     pub utd: bool,
+    /// For a reaction, the event it is on; `body` is then the emoji.
+    pub reacts_to: Option<OwnedEventId>,
 }
 
 impl MessageEv {
@@ -172,6 +174,18 @@ struct RelatesTo {
 }
 
 #[derive(Deserialize)]
+struct ReactionContent {
+    #[serde(rename = "m.relates_to")]
+    relates_to: Annotation,
+}
+
+#[derive(Deserialize)]
+struct Annotation {
+    event_id: OwnedEventId,
+    key: String,
+}
+
+#[derive(Deserialize)]
 struct TombstoneContent {
     replacement_room: Option<String>,
 }
@@ -241,6 +255,14 @@ fn timeline_event(room: &OwnedRoomId, ev: &TimelineEvent, pre_existing: bool) ->
             } else {
                 (None, None, false)
             };
+            let reaction = (ty == "m.reaction" && !utd)
+                .then(|| serde_json::from_str::<ReactionContent>(m.content?.get()).ok())
+                .flatten()
+                .map(|c| c.relates_to);
+            let (reacts_to, body) = match reaction {
+                Some(a) => (Some(a.event_id), Some(text::truncate(&a.key, MAX_BODY).to_owned())),
+                None => (None, body),
+            };
             Some(Ev::Message(MessageEv {
                 room: room.clone(),
                 sender: m.sender?,
@@ -251,6 +273,7 @@ fn timeline_event(room: &OwnedRoomId, ev: &TimelineEvent, pre_existing: bool) ->
                 body,
                 is_edit,
                 utd,
+                reacts_to,
             }))
         }
     }
@@ -456,6 +479,24 @@ mod tests {
         assert!(m.is_edit);
         assert_eq!(m.body.as_deref(), Some("hi"));
         assert!(m.is_text());
+    }
+
+    #[test]
+    fn reaction_carries_its_target_and_key() {
+        let reaction = |content: serde_json::Value| {
+            let ev = tl(serde_json::json!({
+                "type": "m.reaction", "sender": "@u:x", "event_id": "$r", "origin_server_ts": 5, "content": content
+            }));
+            let Some(Ev::Message(m)) = timeline_event(&room(), &ev, false) else { panic!("not a message") };
+            m
+        };
+        let m = reaction(serde_json::json!({
+            "m.relates_to": {"rel_type": "m.annotation", "event_id": "$notice", "key": ".hallpass help"}
+        }));
+        assert_eq!(m.reacts_to.as_ref().map(|e| e.as_str()), Some("$notice"));
+        assert_eq!(m.body.as_deref(), Some(".hallpass help"));
+        assert!(!m.is_text(), "a reaction is never a command");
+        assert_eq!(reaction(serde_json::json!({"m.relates_to": {"key": 5}})).reacts_to, None);
     }
 
     #[test]

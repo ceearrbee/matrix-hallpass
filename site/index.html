@@ -67,7 +67,7 @@ hallpass   @spammer:example.org: welcome! To stay, send the code 9M2PTV within 5
 <pre><code>[[room]]
 id = "!abcdefg:example.org"
 name = "lobby"
-mode = "code"          # any | count | phrase | code
+mode = "code"          # any | count | phrase | code | react
 timeout = "5m"         # 10s to 7d
 max_attempts = 3       # wrong answers before removal (kick or ban)
 ban_after = 3          # third kick in 24h is a ban</code></pre>
@@ -77,6 +77,7 @@ ban_after = 3          # third kick in 24h is a ban</code></pre>
   <tr><td><code>count</code></td><td>N messages (default 3)</td></tr>
   <tr><td><code>phrase</code></td><td>a fixed text; case, spacing, quotes and end punctuation are ignored</td></tr>
   <tr><td><code>code</code></td><td>a random 6-character code, different for each user</td></tr>
+  <tr><td><code>react</code></td><td>the emoji named in the user's own notice, as a reaction; with <code>mute</code>, nobody can post before that</td></tr>
 </table>
 <p>Every key is listed in <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/configuration.org">docs/configuration.org</a>.</p>
 
@@ -96,11 +97,11 @@ accounts don't work.</p>
 
 <h2>Quick install</h2>
 <pre><code>podman run -it --rm -v matrix-hallpass-data:/data:Z \
-  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc3 setup</code></pre>
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc4 setup</code></pre>
 <p>Invite the bot from an account in <code>bot.admins</code>, give it kick, redact and (if using bans) ban power, and disable its Synapse rate limits. See <a href="install.html">Install (Sysadmins)</a> for Quadlet edits, systemd units, secrets and exit codes.</p>
 
 <footer>
-  matrix-hallpass 0.1.1-rc3 ·
+  matrix-hallpass 0.1.1-rc4 ·
   <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
 </footer>
 

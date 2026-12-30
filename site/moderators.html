@@ -43,11 +43,11 @@
   <tr><td><code>.hallpass status [room]</code></td><td>Show enabled state, mode, timeout, pending count and room powers.</td></tr>
   <tr><td><code>.hallpass pending [room]</code></td><td>List joiners currently waiting to pass.</td></tr>
   <tr><td><code>.hallpass pass [room] &lt;user&gt;</code></td><td>Pass a waiting user immediately.</td></tr>
-  <tr><td><code>.hallpass kick [room] &lt;user&gt;</code></td><td>Kick a user now (also triggers <code>redact_on_removal</code> if you have redact power).</td></tr>
-  <tr><td><code>.hallpass ban [room] &lt;user&gt;</code></td><td>Ban a user now (also triggers <code>redact_on_removal</code>).</td></tr>
+  <tr><td><code>.hallpass kick [room] &lt;user&gt;</code></td><td>Kick a user now (also triggers <code>redact_on_removal</code> for tracked pending users if you have redact power).</td></tr>
+  <tr><td><code>.hallpass ban [room] &lt;user&gt;</code></td><td>Ban a user now (also triggers <code>redact_on_removal</code> for tracked users if you have redact power).</td></tr>
   <tr><td><code>.hallpass exempt [room] &lt;user&gt;</code></td><td>Skip checks for this user; <code>unexempt</code> removes, <code>exemptions</code> lists.</td></tr>
   <tr><td><code>.hallpass forget [room] &lt;user&gt;</code></td><td>Clear a user's past pass so they are checked on their next join.</td></tr>
-  <tr><td><code>.hallpass set [room] allow_users +@u:s</code></td><td>Add or remove (<code>-</code>) entries without replacing the whole list (same for <code>allow_servers</code>).</td></tr>
+  <tr><td><code>.hallpass set [room] allow_users +@u:s</code></td><td>Add or remove (<code>-</code>) entries without replacing the whole list (same for <code>allow_servers</code> and <code>cross_room_rooms</code>).</td></tr>
   <tr><td><code>.hallpass unset [room] &lt;key&gt;</code></td><td>Remove a command override and show the active config/default value.</td></tr>
 </table>
 
@@ -59,7 +59,7 @@ the notice, make sure your reply still contains your answer or code.</code></pre
 <p>Full command reference: <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/commands.org">docs/commands.org</a>.</p>
 
 <footer>
-  matrix-hallpass 0.1.1-rc3 ·
+  matrix-hallpass 0.1.1-rc4 ·
   <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
 </footer>
 

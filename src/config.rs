@@ -82,6 +82,8 @@ pub enum Mode {
     Phrase,
     /// A text message equal to a random code issued to this user passes.
     Code,
+    /// The emoji named to this user, as a reaction to their notice, passes.
+    React,
 }
 
 impl Mode {
@@ -91,6 +93,7 @@ impl Mode {
             Mode::Count => "count",
             Mode::Phrase => "phrase",
             Mode::Code => "code",
+            Mode::React => "react",
         }
     }
 
@@ -100,6 +103,38 @@ impl Mode {
             "count" => Some(Mode::Count),
             "phrase" => Some(Mode::Phrase),
             "code" => Some(Mode::Code),
+            "react" => Some(Mode::React),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CrossRoomPass {
+    #[default]
+    Off,
+    All,
+    Allow,
+    Deny,
+}
+
+impl CrossRoomPass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CrossRoomPass::Off => "off",
+            CrossRoomPass::All => "all",
+            CrossRoomPass::Allow => "allow",
+            CrossRoomPass::Deny => "deny",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(CrossRoomPass::Off),
+            "all" => Some(CrossRoomPass::All),
+            "allow" => Some(CrossRoomPass::Allow),
+            "deny" => Some(CrossRoomPass::Deny),
             _ => None,
         }
     }
@@ -114,6 +149,7 @@ macro_rules! policy_keys {
             timeout,
             count,
             phrase,
+            emoji,
             max_attempts,
             notify,
             notice_template,
@@ -129,6 +165,9 @@ macro_rules! policy_keys {
             ban_reason,
             exempt_power_above,
             remember_passed,
+            cross_room_pass,
+            cross_room_rooms,
+            cross_room_pass_template,
             exempt_invited,
             allow_users,
             allow_servers,
@@ -154,6 +193,8 @@ pub struct PolicyLayer {
     pub count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -185,6 +226,12 @@ pub struct PolicyLayer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remember_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_room_pass: Option<CrossRoomPass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_room_rooms: Option<Vec<OwnedRoomId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_room_pass_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exempt_invited: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_users: Option<Vec<OwnedUserId>>,
@@ -204,6 +251,8 @@ pub struct Policy {
     pub timeout: Duration,
     pub count: u32,
     pub phrase: Option<String>,
+    /// Mode `react`: a name or emoji in `text::EMOJI`; `None` = a random one per joiner.
+    pub emoji: Option<String>,
     pub max_attempts: u32,
     pub notify: bool,
     pub notice_template: Option<String>,
@@ -223,6 +272,10 @@ pub struct Policy {
     pub ban_reason: String,
     pub exempt_power_above: i64,
     pub remember_passed: bool,
+    pub cross_room_pass: CrossRoomPass,
+    pub cross_room_rooms: HashSet<OwnedRoomId>,
+    /// Posted when a joiner is exempted or auto-passed via another room; `None` = off.
+    pub cross_room_pass_template: Option<String>,
     pub exempt_invited: bool,
     pub allow_users: HashSet<OwnedUserId>,
     pub allow_servers: HashSet<OwnedServerName>,
@@ -239,6 +292,7 @@ impl Default for Policy {
             timeout: Duration::from_secs(600),
             count: 3,
             phrase: None,
+            emoji: None,
             max_attempts: 0,
             notify: true,
             notice_template: None,
@@ -254,6 +308,9 @@ impl Default for Policy {
             ban_reason: "Repeatedly failed the room check".to_owned(),
             exempt_power_above: 0,
             remember_passed: true,
+            cross_room_pass: CrossRoomPass::Off,
+            cross_room_rooms: HashSet::new(),
+            cross_room_pass_template: None,
             exempt_invited: true,
             allow_users: HashSet::new(),
             allow_servers: HashSet::new(),
@@ -294,23 +351,29 @@ impl Policy {
             ban_reason,
             exempt_power_above,
             remember_passed,
+            cross_room_pass,
             exempt_invited,
             dry_run
         );
         if let Some(p) = &l.phrase {
             self.phrase = Some(p.clone()).filter(|p| !p.trim().is_empty());
         }
-        // An empty text goes back to the built-in one (for `pass_template` and `nick`: off).
+        // An empty text goes back to the built-in one (for `pass_template`, `cross_room_pass_template` and `nick`: off).
         for (dst, src) in [
             (&mut self.notice_template, &l.notice_template),
             (&mut self.group_notice_template, &l.group_notice_template),
             (&mut self.pass_template, &l.pass_template),
+            (&mut self.cross_room_pass_template, &l.cross_room_pass_template),
             (&mut self.overflow_reason, &l.overflow_reason),
             (&mut self.nick, &l.nick),
+            (&mut self.emoji, &l.emoji),
         ] {
             if let Some(t) = src {
                 *dst = Some(t.clone()).filter(|t| !t.trim().is_empty());
             }
+        }
+        if let Some(v) = &l.cross_room_rooms {
+            self.cross_room_rooms = v.iter().cloned().collect();
         }
         if let Some(v) = &l.allow_users {
             self.allow_users = v.iter().cloned().collect();
@@ -342,19 +405,31 @@ impl Policy {
             }
             _ => {}
         }
+        if self.emoji.as_deref().is_some_and(|e| crate::text::emoji_name(e).is_none()) {
+            let names: Vec<&str> = crate::text::EMOJI.iter().map(|(n, _)| *n).collect();
+            return Err(format!("emoji must be one of: {} (empty: a random one)", names.join(", ")));
+        }
         for (name, t) in [
             ("notice_template", &self.notice_template),
             ("group_notice_template", &self.group_notice_template),
             ("pass_template", &self.pass_template),
+            ("cross_room_pass_template", &self.cross_room_pass_template),
         ] {
             if t.as_ref().is_some_and(|t| t.len() > MAX_TEMPLATE_LEN) {
                 return Err(format!("{name} is longer than {MAX_TEMPLATE_LEN} bytes"));
             }
         }
-        for (name, t) in [("notice_template", &self.notice_template), ("pass_template", &self.pass_template)] {
+        for (name, t) in [
+            ("notice_template", &self.notice_template),
+            ("pass_template", &self.pass_template),
+            ("cross_room_pass_template", &self.cross_room_pass_template),
+        ] {
             if t.as_ref().is_some_and(|t| t.matches("{user}").count() > MAX_USER_USES) {
                 return Err(format!("{name} uses {{user}} more than {MAX_USER_USES} times"));
             }
+        }
+        if self.cross_room_pass_template.as_ref().is_some_and(|t| t.matches("{from_room}").count() > MAX_USER_USES) {
+            return Err(format!("cross_room_pass_template uses {{from_room}} more than {MAX_USER_USES} times"));
         }
         let overflow_len = self.overflow_reason.as_ref().map_or(0, String::len);
         if self.kick_reason.len() > MAX_REASON_LEN
@@ -381,11 +456,32 @@ impl Policy {
         if self.allow_users.len() > MAX_ALLOW_ENTRIES || self.allow_servers.len() > MAX_ALLOW_ENTRIES {
             return Err(format!("allow lists hold at most {MAX_ALLOW_ENTRIES} entries"));
         }
+        if self.cross_room_rooms.len() > MAX_ALLOW_ENTRIES {
+            return Err(format!("cross_room_rooms holds at most {MAX_ALLOW_ENTRIES} entries"));
+        }
         Ok(())
     }
 
     pub fn allowlisted(&self, user: &UserId) -> bool {
         self.allow_users.contains(user) || self.allow_servers.iter().any(|s| s == user.server_name())
+    }
+
+    /// Joiners and inviters above this level are trusted. Never below `VOICE_LEVEL`: the bot
+    /// gives that level to everyone who passes in a muted room.
+    pub fn exempt_above(&self) -> i64 {
+        self.exempt_power_above.max(crate::levels::VOICE_LEVEL)
+    }
+
+    pub fn trusts_pass_from(&self, target_room: &RoomId, source_room: &RoomId) -> bool {
+        if target_room == source_room {
+            return false;
+        }
+        match self.cross_room_pass {
+            CrossRoomPass::Off => false,
+            CrossRoomPass::All => true,
+            CrossRoomPass::Allow => self.cross_room_rooms.contains(source_room),
+            CrossRoomPass::Deny => !self.cross_room_rooms.contains(source_room),
+        }
     }
 }
 
@@ -829,6 +925,25 @@ impl Config {
                 self.matrix.homeserver
             ));
         }
+        for rc in &self.rooms {
+            let p = self.policy_for(&rc.id, None);
+            let label = rc.name.as_deref().unwrap_or(rc.id.as_str());
+            if p.cross_room_pass == CrossRoomPass::Allow && p.cross_room_rooms.is_empty() {
+                out.push(format!(
+                    "room {label}: cross_room_pass is \"allow\" but cross_room_rooms is empty (behaves like \"off\")"
+                ));
+            }
+            if p.cross_room_pass == CrossRoomPass::Off && p.cross_room_pass_template.is_some() {
+                out.push(format!("room {label}: cross_room_pass_template is set while cross_room_pass is \"off\""));
+            }
+            for src in &p.cross_room_rooms {
+                if self.room(src).is_none() {
+                    out.push(format!(
+                        "room {label}: cross_room_rooms lists {src}, which has no [[room]] here; it counts only if added with `watch`"
+                    ));
+                }
+            }
+        }
         out
     }
 
@@ -1239,5 +1354,83 @@ admins = ["@admin:example.org"]
                 assert!(err.contains(&format!("unknown field `{key}`")), "{key}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn cross_room_pass_parsing_layering_and_bounds() {
+        let rid = |s: &str| -> OwnedRoomId { s.try_into().unwrap() };
+        assert_eq!(CrossRoomPass::parse("off"), Some(CrossRoomPass::Off));
+        assert_eq!(CrossRoomPass::parse("all"), Some(CrossRoomPass::All));
+        assert_eq!(CrossRoomPass::parse("allow"), Some(CrossRoomPass::Allow));
+        assert_eq!(CrossRoomPass::parse("deny"), Some(CrossRoomPass::Deny));
+        assert_eq!(CrossRoomPass::parse("invalid"), None);
+        for v in [CrossRoomPass::Off, CrossRoomPass::All, CrossRoomPass::Allow, CrossRoomPass::Deny] {
+            assert_eq!(CrossRoomPass::parse(v.as_str()), Some(v));
+        }
+
+        let text = format!(
+            "{BASE}\n[defaults]\ncross_room_pass = \"all\"\ncross_room_pass_template = \"Welcome {{user}} from {{from_room}}\"\n\n[[room]]\nid = \"!target:example.org\"\ncross_room_pass = \"allow\"\ncross_room_rooms = [\"!a:example.org\"]\n"
+        );
+        let c: Config = toml::from_str(&text).unwrap();
+        c.validate().unwrap();
+        let p = c.policy_for(&rid("!target:example.org"), None);
+        assert_eq!(p.cross_room_pass, CrossRoomPass::Allow);
+        assert!(p.cross_room_rooms.contains(&rid("!a:example.org")));
+        assert_eq!(p.cross_room_pass_template.as_deref(), Some("Welcome {user} from {from_room}"));
+
+        let override_layer = PolicyLayer {
+            cross_room_pass: Some(CrossRoomPass::Deny),
+            cross_room_rooms: Some(vec![rid("!b:example.org")]),
+            cross_room_pass_template: Some(" ".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&override_layer).unwrap();
+        assert_eq!(serde_json::from_str::<PolicyLayer>(&json).unwrap(), override_layer);
+        let overridden = c.policy_for(&rid("!target:example.org"), Some(&override_layer));
+        assert_eq!(overridden.cross_room_pass, CrossRoomPass::Deny);
+        assert_eq!(overridden.cross_room_pass_template, None);
+
+        let target = rid("!target:example.org");
+        let a = rid("!a:example.org");
+        let b = rid("!b:example.org");
+        assert!(!Policy::default().trusts_pass_from(&target, &a));
+        let all = Policy { cross_room_pass: CrossRoomPass::All, ..Policy::default() };
+        assert!(!all.trusts_pass_from(&target, &target));
+        assert!(all.trusts_pass_from(&target, &a));
+        assert!(p.trusts_pass_from(&target, &a));
+        assert!(!p.trusts_pass_from(&target, &b));
+        assert!(overridden.trusts_pass_from(&target, &a));
+        assert!(!overridden.trusts_pass_from(&target, &b));
+
+        let too_long = Policy { cross_room_pass_template: Some("x".repeat(MAX_TEMPLATE_LEN + 1)), ..Policy::default() };
+        assert!(too_long.validate().unwrap_err().contains("cross_room_pass_template"));
+        let too_many_users =
+            Policy { cross_room_pass_template: Some("{user} ".repeat(MAX_USER_USES + 1)), ..Policy::default() };
+        assert!(too_many_users.validate().unwrap_err().contains("cross_room_pass_template"));
+        let too_many_rooms =
+            Policy { cross_room_pass_template: Some("{from_room} ".repeat(MAX_USER_USES + 1)), ..Policy::default() };
+        let err = too_many_rooms.validate().unwrap_err();
+        assert!(err.contains("cross_room_pass_template") && err.contains("{from_room}"), "{err}");
+
+        let many: HashSet<OwnedRoomId> = (0..=MAX_ALLOW_ENTRIES).map(|i| rid(&format!("!r{i}:example.org"))).collect();
+        let too_many_list = Policy { cross_room_rooms: many, ..Policy::default() };
+        assert!(too_many_list.validate().unwrap_err().contains("cross_room_rooms"));
+    }
+
+    #[test]
+    fn cross_room_warnings_flag_footguns() {
+        let text = format!(
+            "{BASE}\n\
+             [[room]]\nid = \"!a:example.org\"\nname = \"a\"\ncross_room_pass = \"allow\"\n\n\
+             [[room]]\nid = \"!b:example.org\"\nname = \"b\"\ncross_room_pass = \"off\"\ncross_room_pass_template = \"hi {{user}}\"\n\n\
+             [[room]]\nid = \"!c:example.org\"\nname = \"c\"\ncross_room_pass = \"allow\"\ncross_room_rooms = [\"!c:example.org\", \"!missing:example.org\"]\n"
+        );
+        let c: Config = toml::from_str(&text).unwrap();
+        c.validate().unwrap();
+        let w = c.warnings();
+        assert!(w.iter().any(|s| s.contains("room a:") && s.contains("empty")), "{w:?}");
+        assert!(w.iter().any(|s| s.contains("room b:") && s.contains("off")), "{w:?}");
+        assert!(!w.iter().any(|s| s.contains("lists !c:example.org")), "a list shared by all rooms is fine: {w:?}");
+        assert!(w.iter().any(|s| s.contains("room c:") && s.contains("!missing:example.org")), "{w:?}");
     }
 }

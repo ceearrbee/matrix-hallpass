@@ -15,6 +15,7 @@ pub enum Exemption {
     Allowlist,
     Manual,
     PassedBefore,
+    PassedElsewhere,
     Invited,
 }
 
@@ -26,6 +27,7 @@ impl Exemption {
             Exemption::Allowlist => "allowlist",
             Exemption::Manual => "manual exemption",
             Exemption::PassedBefore => "passed before",
+            Exemption::PassedElsewhere => "passed in another room",
             Exemption::Invited => "invited",
         }
     }
@@ -63,8 +65,9 @@ pub struct JoinFacts {
     pub allowlisted: bool,
     pub manually_exempt: bool,
     pub passed_before: bool,
+    pub passed_elsewhere: bool,
     pub prev: Option<Membership>,
-    /// The inviter is known and has power above `exempt_power_above`. Invite power
+    /// The inviter is known and has power above `Policy::exempt_above`. Invite power
     /// is 0 by default, so an invite from an ordinary member vouches for nothing.
     pub inviter_trusted: bool,
 }
@@ -73,7 +76,7 @@ pub fn exemption(policy: &Policy, f: &JoinFacts) -> Option<Exemption> {
     if f.is_admin {
         return Some(Exemption::Admin);
     }
-    if f.power.exceeds(policy.exempt_power_above) {
+    if f.power.exceeds(policy.exempt_above()) {
         return Some(Exemption::Power);
     }
     if f.allowlisted {
@@ -84,6 +87,9 @@ pub fn exemption(policy: &Policy, f: &JoinFacts) -> Option<Exemption> {
     }
     if policy.remember_passed && f.passed_before {
         return Some(Exemption::PassedBefore);
+    }
+    if policy.cross_room_pass != config::CrossRoomPass::Off && f.passed_elsewhere {
+        return Some(Exemption::PassedElsewhere);
     }
     // Only an invite from a trusted member. A knock alone is not.
     if policy.exempt_invited && f.prev == Some(Membership::Invite) && f.inviter_trusted {
@@ -126,11 +132,17 @@ pub fn on_message(p: &mut Pending, policy: &Policy, m: &MessageEv) -> Outcome {
             let need = if p.mode == Mode::Any { 1 } else { p.required.max(1) };
             if p.msg_count >= need { Outcome::Passed } else { Outcome::Counted }
         }
-        Mode::Phrase | Mode::Code => {
+        Mode::Phrase | Mode::Code | Mode::React => {
             if m.utd {
                 return Outcome::Undecryptable;
             }
-            if !m.is_text() {
+            let answers = if p.mode == Mode::React {
+                // On the user's own notice. After a crash its ID may be unknown: then any message will do.
+                m.reacts_to.as_ref().is_some_and(|on| p.challenge_event_id.as_ref().is_none_or(|c| c == on))
+            } else {
+                m.is_text()
+            };
+            if !answers {
                 return Outcome::Ignored;
             }
             // Out of attempts: a later right answer must not pass, or guesses sent in one
@@ -142,6 +154,7 @@ pub fn on_message(p: &mut Pending, policy: &Policy, m: &MessageEv) -> Outcome {
             let body = m.body.as_deref().unwrap_or("");
             let ok = match p.mode {
                 Mode::Code => p.code.as_deref().is_some_and(|c| text::matches_code(body, c)),
+                Mode::React => p.code.as_deref().is_some_and(|name| text::matches_emoji(body, name)),
                 // The phrase from the user's notice, or the room's current one.
                 _ => [p.extra.phrase.as_deref(), policy.phrase.as_deref()]
                     .into_iter()
@@ -260,6 +273,7 @@ mod tests {
             body: body.map(str::to_owned),
             is_edit: false,
             utd,
+            reacts_to: None,
         }
     }
 
@@ -270,6 +284,7 @@ mod tests {
             allowlisted: false,
             manually_exempt: false,
             passed_before: false,
+            passed_elsewhere: false,
             prev: None,
             inviter_trusted: true,
         }
@@ -286,10 +301,25 @@ mod tests {
     fn exemptions_in_order() {
         let p = Policy::default();
         assert_eq!(exemption(&p, &facts()), None);
-        assert_eq!(exemption(&p, &JoinFacts { power: UserPower::Finite(1), ..facts() }), Some(Exemption::Power));
+        assert_eq!(exemption(&p, &JoinFacts { power: UserPower::Finite(1), ..facts() }), None, "voice");
+        assert_eq!(exemption(&p, &JoinFacts { power: UserPower::Finite(2), ..facts() }), Some(Exemption::Power));
         assert_eq!(exemption(&p, &JoinFacts { power: UserPower::Infinite, ..facts() }), Some(Exemption::Power));
         assert_eq!(exemption(&p, &JoinFacts { allowlisted: true, ..facts() }), Some(Exemption::Allowlist));
         assert_eq!(exemption(&p, &JoinFacts { passed_before: true, ..facts() }), Some(Exemption::PassedBefore));
+        assert_eq!(exemption(&p, &JoinFacts { passed_elsewhere: true, ..facts() }), None);
+        let cross = Policy { cross_room_pass: config::CrossRoomPass::All, ..Policy::default() };
+        assert_eq!(
+            exemption(&cross, &JoinFacts { passed_elsewhere: true, ..facts() }),
+            Some(Exemption::PassedElsewhere)
+        );
+        assert_eq!(
+            exemption(&cross, &JoinFacts { passed_before: true, passed_elsewhere: true, ..facts() }),
+            Some(Exemption::PassedBefore)
+        );
+        assert_eq!(
+            exemption(&cross, &JoinFacts { passed_elsewhere: true, prev: Some(Membership::Invite), ..facts() }),
+            Some(Exemption::PassedElsewhere)
+        );
         assert_eq!(exemption(&p, &JoinFacts { prev: Some(Membership::Invite), ..facts() }), Some(Exemption::Invited));
         assert_eq!(exemption(&p, &JoinFacts { prev: Some(Membership::Knock), ..facts() }), None);
         assert_eq!(
@@ -320,7 +350,8 @@ mod tests {
         let p = Policy::default();
         assert_eq!(exemption(&p, &JoinFacts { power: UserPower::Unknown, ..facts() }), None);
         assert_eq!(exemption(&p, &JoinFacts { power: UserPower::Finite(0), ..facts() }), None);
-        assert_eq!(exemption(&p, &JoinFacts { power: UserPower::Finite(1), ..facts() }), Some(Exemption::Power));
+        assert_eq!(exemption(&p, &JoinFacts { power: UserPower::Finite(1), ..facts() }), None, "voice");
+        assert_eq!(exemption(&p, &JoinFacts { power: UserPower::Finite(2), ..facts() }), Some(Exemption::Power));
         assert_eq!(exemption(&p, &JoinFacts { power: UserPower::Infinite, ..facts() }), Some(Exemption::Power));
     }
 
@@ -335,6 +366,37 @@ mod tests {
         assert_eq!(on_message(&mut p, &pol, &msg("m.room.message", Some("a"), false)), Outcome::Counted);
         assert_eq!(on_message(&mut p, &pol, &msg("m.room.encrypted", None, true)), Outcome::Counted);
         assert_eq!(on_message(&mut p, &pol, &msg("m.sticker", None, false)), Outcome::Passed);
+    }
+
+    #[test]
+    fn react_mode_takes_the_right_emoji_on_the_users_notice() {
+        let pol = Policy { max_attempts: 2, ..Policy::default() };
+        let react = |on: &str, key: &str| MessageEv {
+            reacts_to: Some(on.try_into().unwrap()),
+            ..msg("m.reaction", Some(key), false)
+        };
+        let new = || Pending {
+            code: Some("rocket".into()),
+            challenge_event_id: Some("$c".try_into().unwrap()),
+            ..pending(Mode::React)
+        };
+        let mut p = new();
+        assert_eq!(on_message(&mut p, &pol, &react("$other", "\u{1F680}")), Outcome::Ignored);
+        assert_eq!(on_message(&mut p, &pol, &msg("m.room.message", Some("rocket"), false)), Outcome::Ignored);
+        assert_eq!(p.attempts, 0);
+        assert_eq!(on_message(&mut p, &pol, &react("$c", "\u{1F440}")), Outcome::Attempt { exhausted: false });
+        assert_eq!(on_message(&mut p, &pol, &react("$c", "\u{1F680}")), Outcome::Passed);
+
+        let mut p = new();
+        for _ in 0..2 {
+            on_message(&mut p, &pol, &react("$c", "\u{1F440}"));
+        }
+        assert_eq!(on_message(&mut p, &pol, &react("$c", "\u{1F680}")), Outcome::Attempt { exhausted: true });
+
+        let mut p = Pending { challenge_event_id: None, ..new() };
+        assert_eq!(on_message(&mut p, &pol, &react("$lost", "\u{1F680}")), Outcome::Passed);
+        let mut p = Pending { code: None, ..new() };
+        assert_eq!(on_message(&mut p, &pol, &react("$c", "\u{1F680}")), Outcome::Attempt { exhausted: false });
     }
 
     #[test]

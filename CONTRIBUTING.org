@@ -18,7 +18,7 @@ just load         # LOAD_N joiners per room (default 300): kick latency, notice 
 #+end_src
 They need podman, and the network once to pull the Synapse image (pinned in ~tests/e2e.sh~; ~SYNAPSE_IMAGE~ overrides it). ~PODMAN~ sets the podman command (default ~podman~, or ~host-spawn podman~ inside a Fedora toolbox when ~podman~ is not on ~PATH~).
 
-The e2e test uses real encrypted rooms: ~examples/e2e_client.rs~ is a small matrix-sdk client that joins, reads the bot's encrypted notices and answers encrypted. ~tests/harness.py~ holds the helpers the three Python scripts share. ~FAULTS_ONLY=crash,stop~ runs some fault scenarios; ~E2E_BIN=PATH~ tests a given binary instead of building one. In CI, the fault tests run by hand: /Run workflow/ on ~ci~ with /faults/ ticked.
+The e2e test uses real encrypted rooms: ~examples/e2e_client.rs~ is a small matrix-sdk client that joins, reads the bot's encrypted notices and answers encrypted. ~tests/harness.py~ holds the helpers the Python scripts share. ~FAULTS_ONLY=crash,stop~ runs some fault scenarios; ~E2E_BIN=PATH~ tests a given binary instead of building one. Runs side by side need their own ~E2E_NAME~, ~E2E_PORT~ and ~E2E_WORK~ (absolute path). ~E2E_OLD_BIN=PATH tests/e2e.sh upgrade~ upgrades the database of an older release binary and rolls back. In CI, the fault tests run by hand: /Run workflow/ on ~ci~ with /faults/ ticked.
 
 * Releasing
 1. Set ~version~ in ~Cargo.toml~ (a prerelease is ~0.2.0-rc.1~, tagged ~v0.2.0-rc.1~), move the CHANGELOG entry out of "unreleased", commit.

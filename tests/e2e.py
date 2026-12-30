@@ -15,7 +15,7 @@ import urllib.request
 
 # -I leaves the script's directory off sys.path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from harness import (GRACE_S, Client, args, bot_notices, check, finish, register, start_bot, synapse, wait_for,
+from harness import (GRACE_S, ApiError, Client, args, bot_notices, check, finish, register, start_bot, synapse, wait_for,
                      write_creds, write_private)
 
 TIMEOUT_S = 12
@@ -32,7 +32,8 @@ def main():
     admin, _ = register(base, secret, "admin", admin=True)
     bot_api, bot_pw = register(base, secret, "hallpass")
     bot = bot_api.user
-    users = {n: register(base, secret, n)[0] for n in ("silent", "talker", "invited", "coder", "wrong", "enc", "enc2", "restart", "rando")}
+    users = {n: register(base, secret, n)[0] for n in ("silent", "talker", "invited", "coder", "wrong", "enc", "enc2", "restart", "rando",
+                                                     "react1", "react2", "react3", "ereact", "cross1", "cross2")}
     # Real E2EE users (matrix-sdk, through examples/e2e_client.rs).
     clients = {}
     for n in ("ephrase", "ecode", "ewrong", "erestart"):
@@ -49,7 +50,11 @@ def main():
     control = admin.create_room("control", invite=[bot], power=power)
     # Not in the config: added with `watch`, joined by the bot (public room, no invite).
     r_watch = admin.create_room("watched", power=power)
-    rooms = (r_any, r_code, r_enc, r_ephrase, r_ecode, control)
+    r_mute = admin.create_room("muted", invite=[bot], power=power)
+    r_emute = admin.create_room("enc-muted", encrypted=True, invite=[bot], power=power)
+    r_xa = admin.create_room("cross-a", invite=[bot], power=power)
+    r_xb = admin.create_room("cross-b", invite=[bot], power=power)
+    rooms = (r_any, r_code, r_enc, r_ephrase, r_ecode, r_mute, r_emute, r_xa, r_xb, control)
 
     write_creds(a.work, bot_pw)
     state = os.path.join(a.work, "state")
@@ -95,6 +100,22 @@ id = "{r_ecode}"
 mode = "code"
 max_attempts = 2
 timeout = "60s"
+
+[[room]]
+id = "{r_mute}"
+
+[[room]]
+id = "{r_emute}"
+emoji = "rocket"
+
+[[room]]
+id = "{r_xa}"
+
+[[room]]
+id = "{r_xb}"
+timeout = "10m"
+cross_room_pass = "allow"
+cross_room_rooms = ["{r_xa}"]
 """
     write_private(os.path.join(a.work, "bot.toml"), bot_toml)
     def audit_has(text):
@@ -313,6 +334,82 @@ timeout = "60s"
         proc.send_signal(signal.SIGHUP)
         ok = wait_for(lambda: shown(r_any) == profile, 15)
         check("nick: a nick removed from the file is undone on a reload", bool(ok), f"{shown(r_any)!r} / profile {profile!r}")
+
+        # mute: newcomers cannot post until they react to their own notice with the named emoji.
+        def levels(room):
+            return admin.req("GET", f"/_matrix/client/v3/rooms/{admin.q(room)}/state/m.room.power_levels/")[1]
+        def react(user, room, on, key):
+            return users[user].send(room, None, "m.reaction",
+                                    {"m.relates_to": {"rel_type": "m.annotation", "event_id": on, "key": key}})
+        def refused(user, room):
+            try:
+                users[user].send(room, "hello")
+                return False
+            except ApiError as e:
+                return e.code == 403
+        def notice_for(user):
+            return next((e for e in bot_notices(admin, r_mute, bot)
+                         if users[user].user in e.get("content", {}).get("body", "")), None)
+        for r in (r_mute, r_emute):
+            admin.send(control, f".hallpass mute {r} on")
+        ok = wait_for(lambda: all(levels(r).get("events_default") == 1 for r in (r_mute, r_emute)), 15)
+        check("mute: the bot raises the level to post", bool(ok))
+        # More than two at once would share a notice.
+        for n in ("react1", "react2"):
+            users[n].join(r_mute)
+        users["ereact"].join(r_emute)
+        found = {n: wait_for(lambda n=n: notice_for(n), 10) for n in ("react1", "react2")}
+        check("react: each joiner gets a notice of their own",
+              all(found.values()) and found["react1"]["event_id"] != found["react2"]["event_id"])
+        users["react3"].join(r_mute)
+        check("react: a joiner cannot post before passing", refused("react1", r_mute))
+        glyphs = {"thumbs up": "\U0001F44D", "red heart": "\u2764\ufe0f", "party popper": "\U0001F389", "rocket": "\U0001F680",
+                  "eyes": "\U0001F440", "fire": "\U0001F525", "clapping hands": "\U0001F44F", "waving hand": "\U0001F44B",
+                  "star": "\u2b50\ufe0f", "pizza": "\U0001F355", "rainbow": "\U0001F308", "robot": "\U0001F916"}
+        asked = {n: next(g for name, g in glyphs.items() if f"the {name} emoji" in e["content"]["body"])
+                 for n, e in found.items()}
+        react("react1", r_mute, found["react1"]["event_id"], "\U0001F44E")
+        time.sleep(1)
+        check("react: a wrong emoji gives nothing", users["react1"].user not in levels(r_mute)["users"])
+        for n, e in found.items():
+            react(n, r_mute, e["event_id"], asked[n])
+        ok = wait_for(lambda: all(levels(r_mute)["users"].get(users[n].user) == 1 for n in found), 10)
+        check("react: two joiners passing together both get voice", bool(ok), json.dumps(levels(r_mute)["users"]))
+        check("react: a joiner can post after passing", not refused("react1", r_mute))
+        ok = wait_for(lambda: all(not admin.event(r_mute, e["event_id"]).get("content") for e in found.values()), 10)
+        check("react: the notices are deleted", bool(ok))
+        enc = wait_for(lambda: next((e for e in admin.timeline(r_emute)
+                                     if e["sender"] == bot and e["type"] == "m.room.encrypted"), None), 10)
+        if enc:
+            react("ereact", r_emute, enc["event_id"], "\U0001F680")
+        ok = wait_for(lambda: levels(r_emute)["users"].get(users["ereact"].user) == 1, 10)
+        check("react: passing in an encrypted room gives voice", bool(ok))
+        ok = wait_for(lambda: admin.membership(r_mute, users["react3"].user) == "leave", TIMEOUT_S + 15)
+        check("react: a silent joiner is kicked", bool(ok))
+        admin.send(control, f".hallpass mute {r_mute} off")
+        ok = wait_for(lambda: levels(r_mute).get("events_default") == 0, 10)
+        check("mute off: anyone can post again", bool(ok))
+
+        # cross_room_pass: room B trusts a pass in room A, until a ban in A.
+        def named_in_b(user):
+            return any(users[user].user in e.get("content", {}).get("body", "") for e in bot_notices(admin, r_xb, bot))
+        users["cross1"].join(r_xb)
+        ok = wait_for(lambda: named_in_b("cross1"), 15)
+        users["cross1"].join(r_xa)
+        users["cross1"].send(r_xa, "hello")
+        ok = ok and wait_for(lambda: audit_has(f"passed {users['cross1'].user} in {r_xb}"), 15)
+        check("cross-room: a pass in A releases the user waiting in B", bool(ok))
+        users["cross2"].join(r_xa)
+        users["cross2"].send(r_xa, "hello")
+        wait_for(lambda: audit_has(f"passed {users['cross2'].user} in {r_xa}"), 15)
+        users["cross2"].join(r_xb)
+        time.sleep(5)  # past the 2 s notice window
+        check("cross-room: a user who passed in A joins B unchecked", not named_in_b("cross2"))
+        admin.req("POST", f"/_matrix/client/v3/rooms/{admin.q(r_xa)}/ban", {"user_id": users["cross2"].user})
+        time.sleep(2)
+        users["cross2"].leave(r_xb)
+        users["cross2"].join(r_xb)
+        check("cross-room: a ban in A ends that", bool(wait_for(lambda: named_in_b("cross2"), 15)))
 
         # Watch a room from Matrix: the bot joins it and challenges joiners; unwatch stops that.
         admin.send(control, f".hallpass watch {r_watch} wroom")

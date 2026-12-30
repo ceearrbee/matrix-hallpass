@@ -287,7 +287,7 @@ const KINDS: [&str; 20] = [
 
 const SCRIPT: &str = include_str!("report.js");
 /// CSP hash of `SCRIPT`; `script_hash_matches` prints the new value after an edit.
-const SCRIPT_HASH: &str = "sha256-vjyP7CSB5l1rNWo3BYfdzkKz/HW2tYpSeGQveRz5qyI=";
+const SCRIPT_HASH: &str = "sha256-aVMvvCDq4KbxhyRhgM/9e9UzVD7MZ7XHfjrNtoyzgfY=";
 
 /// Controls and empty containers that `report.js` fills.
 const EXPLORER: &str = r#"<div id="explore" hidden>

@@ -13,12 +13,14 @@ pub(super) fn format_policy_lines(header: &str, p: &Policy, o: &PolicyLayer, glo
     };
     let mut users: Vec<String> = p.allow_users.iter().map(ToString::to_string).collect();
     let mut servers: Vec<String> = p.allow_servers.iter().map(ToString::to_string).collect();
+    let mut cross_rooms: Vec<String> = p.cross_room_rooms.iter().map(ToString::to_string).collect();
     let lines = [
         format!("enabled = {}{}", p.enabled, mark(o.enabled.is_some())),
         format!("mode = {}{}", p.mode.as_str(), mark(o.mode.is_some())),
         format!("timeout = {}{}", Human(p.timeout), mark(o.timeout.is_some())),
         format!("count = {}{}", p.count, mark(o.count.is_some())),
         format!("phrase = {}{}", p.phrase.as_deref().unwrap_or("(none)"), mark(o.phrase.is_some())),
+        format!("emoji = {}{}", p.emoji.as_deref().unwrap_or("(random)"), mark(o.emoji.is_some())),
         format!("max_attempts = {}{}", p.max_attempts, mark(o.max_attempts.is_some())),
         format!("notify = {}{}", p.notify, mark(o.notify.is_some())),
         format!(
@@ -46,6 +48,13 @@ pub(super) fn format_policy_lines(header: &str, p: &Policy, o: &PolicyLayer, glo
         format!("ban_reason = {}{}", p.ban_reason, mark(o.ban_reason.is_some())),
         format!("exempt_power_above = {}{}", p.exempt_power_above, mark(o.exempt_power_above.is_some())),
         format!("remember_passed = {}{}", p.remember_passed, mark(o.remember_passed.is_some())),
+        format!("cross_room_pass = {}{}", p.cross_room_pass.as_str(), mark(o.cross_room_pass.is_some())),
+        format!("cross_room_rooms = {}{}", list(&mut cross_rooms), mark(o.cross_room_rooms.is_some())),
+        format!(
+            "cross_room_pass_template = {}{}",
+            p.cross_room_pass_template.as_deref().unwrap_or("(off)"),
+            mark(o.cross_room_pass_template.is_some())
+        ),
         format!("exempt_invited = {}{}", p.exempt_invited, mark(o.exempt_invited.is_some())),
         format!("allow_users = {}{}", list(&mut users), mark(o.allow_users.is_some())),
         format!("allow_servers = {}{}", list(&mut servers), mark(o.allow_servers.is_some())),
@@ -92,6 +101,7 @@ pub(super) fn join_requirement(p: &Policy, left: Duration, dry: bool) -> String 
         Mode::Count => format!("{} messages", p.count),
         Mode::Phrase => "the phrase".to_owned(),
         Mode::Code => "their code".to_owned(),
+        Mode::React => "their emoji as a reaction".to_owned(),
     };
     // The prior kicks are not read here, so with `ban_after` above 1 the line names the rule.
     let fate = match p.ban_after {

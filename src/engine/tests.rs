@@ -213,6 +213,7 @@ fn text_in(room: &str, user: &str, id: &str, body: &str) -> Ev {
         body: Some(body.into()),
         is_edit: false,
         utd: false,
+        reacts_to: None,
     })
 }
 
@@ -264,6 +265,7 @@ fn utd_msg(user: &str, id: &str) -> Ev {
         body: None,
         is_edit: false,
         utd: true,
+        reacts_to: None,
     })
 }
 
@@ -1762,7 +1764,8 @@ async fn promotion_passes_in_any_phase() {
 #[tokio::test]
 async fn no_redactions_without_power() {
     let mut t = T::new("mode = \"code\"\nredact_replies = true");
-    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: false, send: true });
+    t.e.room_mut(&room()).powers =
+        Some(Powers { kick: true, ban: true, redact: false, send: true, voice: true, reactions: true });
     t.feed(vec![join("@u:x", "$j", None)]).await;
     t.after(0);
     t.e.on_result(sent(&t, &["@u:x"], Some("$chal")));
@@ -1961,7 +1964,7 @@ async fn dry_run_mode_logs_without_kicking() {
 #[test]
 fn custom_notice_template_renders_in_html() {
     let custom = "Welcome {user}! Your code is <b>{code}</b> within {timeout}.";
-    let html = render_challenge_html(Some(custom), Mode::Code, "@alice:example.org", Some("XYZ123"), "10m", "", 1);
+    let html = render_challenge_html(Some(custom), "", "@alice:example.org", Some("XYZ123"), "10m", "", 1);
     assert_eq!(html, "Welcome @alice:example.org! Your code is &lt;b&gt;XYZ123&lt;/b&gt; within 10m.");
 }
 
@@ -2482,7 +2485,7 @@ async fn a_gap_keeps_joined_members_so_a_profile_change_is_not_a_join() {
     assert!(t.pending("@u:x").is_some());
     assert!(t.e.rooms.get(&room()).is_some_and(|r| r.joined.contains(&uid("@u:x"))));
 
-    t.e.finish(&T::key("@u:x"), Resolution::Passed("answered".into()));
+    t.e.finish(&T::key("@u:x"), Resolution::Passed(PassedBy::Answered));
     assert!(t.pending("@u:x").is_none());
     assert!(t.e.rooms.get(&room()).is_some_and(|r| r.joined.contains(&uid("@u:x"))));
 
@@ -2746,11 +2749,12 @@ async fn watched_room_mod_cannot_view_global_stats_or_room_list() {
     t.e.room_mut(&room()).power_cache = Some(make_pl(serde_json::json!({ "@mod:x": 50 })));
 
     t.feed(vec![text_in("!control:x", "@mod:x", "$c1", ".hallpass stats !room:x all")]).await;
+    assert!(!t.take().iter().any(|r| matches!(r, Request::Notice { .. })));
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c1b", ".hallpass stats !room:x all")]).await;
     let reqs = t.take();
     assert!(
-        reqs.iter().any(
-            |r| matches!(r, Request::Notice { body, .. } if body.contains("only bot admins can view global stats"))
-        )
+        reqs.iter().any(|r| matches!(r, Request::Notice { body, .. } if body.starts_with("usage: .hallpass stats ")))
     );
 
     t.feed(vec![text_in("!control:x", "@mod:x", "$c2", ".hallpass rooms !room:x")]).await;
@@ -3112,12 +3116,12 @@ async fn rate_limit_clock_starts_at_the_first_429() {
 
 #[test]
 fn challenge_queue_lists_each_waiting_user_once_in_order() {
-    let mut q = ChallengeQueue::new(Vec::new());
+    let mut q = ChallengeQueue::from_users(Vec::new());
     for u in ["@a:x", "@b:x", "@a:x", "@c:x"] {
-        q.push(uid(u));
+        q.push(uid(u), ());
     }
     q.drop_user(&uid("@b:x"));
-    q.push(uid("@b:x"));
+    q.push(uid("@b:x"), ());
     q.drop_user(&uid("@c:x"));
     assert_eq!(q.into_users(), vec![uid("@a:x"), uid("@b:x")]);
 }
@@ -5638,7 +5642,8 @@ async fn rooms_shows_each_room_with_nick_and_pending_count() {
     t.e.store.record_stat(now_ms(), &room(), "passed").unwrap();
     t.e.store.record_stat(now_ms(), &room(), "kicked").unwrap();
     t.e.store.record_stat(now_ms() - 8 * DAY_MS, &room(), "banned").unwrap();
-    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: false, send: true });
+    t.e.room_mut(&room()).powers =
+        Some(Powers { kick: true, ban: true, redact: false, send: true, voice: true, reactions: true });
     ask_any(&mut t, "$s1", "timeout main 5m").await;
     t.take();
 
@@ -5866,7 +5871,8 @@ fn redacted(reqs: &[Request]) -> Vec<String> {
 #[tokio::test]
 async fn removal_by_other_redacts_messages() {
     let mut t = T::new("mode = \"count\"\ncount = 5\nredact_on_removal = true\nredact_challenge = false");
-    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.e.room_mut(&room()).powers =
+        Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
     t.feed(vec![join("@u:x", "$j", None)]).await;
     t.feed(vec![text("@u:x", "$m1", "spam"), text("@u:x", "$m2", "spam")]).await;
     t.take();
@@ -5888,7 +5894,8 @@ async fn removal_redacts_answers_past_max_attempts() {
     let mut t = T::new(
         "mode = \"phrase\"\nphrase = \"open sesame\"\nmax_attempts = 1\nredact_on_removal = true\nredact_challenge = false",
     );
-    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.e.room_mut(&room()).powers =
+        Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
     t.feed(vec![join("@u:x", "$j", None)]).await;
     t.feed(vec![text("@u:x", "$m1", "no"), text("@u:x", "$m2", "nope"), text("@u:x", "$m3", "still no")]).await;
     t.take();
@@ -5903,7 +5910,8 @@ async fn removal_redacts_answers_past_max_attempts() {
 async fn removal_redaction_needs_setting_and_other_sender() {
     for (extra, sender) in [("", ADMIN), ("redact_on_removal = true", "@u:x")] {
         let mut t = T::new(&format!("mode = \"count\"\ncount = 5\nredact_challenge = false\n{extra}"));
-        t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+        t.e.room_mut(&room()).powers =
+            Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
         t.feed(vec![join("@u:x", "$j", None)]).await;
         t.feed(vec![text("@u:x", "$m1", "hi")]).await;
         t.take();
@@ -5916,7 +5924,8 @@ async fn removal_redaction_needs_setting_and_other_sender() {
 #[tokio::test]
 async fn removal_redaction_skipped_in_dry_run() {
     let mut t = T::new("mode = \"count\"\ncount = 5\nredact_on_removal = true\ndry_run = true");
-    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.e.room_mut(&room()).powers =
+        Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
     t.feed(vec![join("@u:x", "$j", None)]).await;
     t.feed(vec![text("@u:x", "$m1", "hi")]).await;
     t.take();
@@ -5946,7 +5955,8 @@ async fn removal_before_the_first_power_read_redacts_when_the_bot_may() {
 #[tokio::test]
 async fn second_removal_redacts_only_messages_since_the_rejoin() {
     let mut t = T::new(REDACT_ON_REMOVAL);
-    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.e.room_mut(&room()).powers =
+        Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
     t.feed(vec![join("@u:x", "$j", None), text("@u:x", "$m1", "spam")]).await;
     t.take();
     t.feed(vec![leave_by(ADMIN, "@u:x", "$k")]).await;
@@ -5965,7 +5975,8 @@ async fn second_removal_redacts_only_messages_since_the_rejoin() {
 async fn moderator_kick_redacts_only_with_the_redact_level() {
     for (redact_level, want) in [(50, vec!["$m1"]), (80, vec![])] {
         let mut t = T::new(REDACT_ON_REMOVAL);
-        t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+        t.e.room_mut(&room()).powers =
+            Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
         t.e.test.powers.insert(uid("@mod:x"), 50);
         t.e.test.powers.insert(uid("@u:x"), 0);
         t.e.test.room_power_levels.insert(room(), bot_levels(100, 10, redact_level));
@@ -5986,7 +5997,8 @@ async fn moderator_kick_redacts_only_with_the_redact_level() {
 async fn client_kick_redacts_only_with_the_redact_level() {
     for (redact_level, want) in [(50, vec!["$m1"]), (80, vec![])] {
         let mut t = T::new(REDACT_ON_REMOVAL);
-        t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+        t.e.room_mut(&room()).powers =
+            Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
         t.e.test.powers.insert(uid("@mod:x"), 50);
         t.e.test.room_power_levels.insert(room(), bot_levels(100, 10, redact_level));
         t.feed(vec![join("@u:x", "$j", None), text("@u:x", "$m1", "spam")]).await;
@@ -6002,7 +6014,8 @@ async fn client_kick_redacts_only_with_the_redact_level() {
 async fn ban_command_for_a_user_who_left_redacts_once() {
     for (who, redact_level, want) in [(ADMIN, 50, vec!["$m1"]), ("@mod:x", 50, vec!["$m1"]), ("@mod:x", 80, vec![])] {
         let mut t = T::new(REDACT_ON_REMOVAL);
-        t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+        t.e.room_mut(&room()).powers =
+            Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
         t.e.test.powers.insert(uid("@mod:x"), 50);
         t.e.test.powers.insert(uid("@u:x"), 0);
         t.e.test.room_power_levels.insert(room(), bot_levels(100, 10, redact_level));
@@ -6081,7 +6094,8 @@ async fn timed_toggle_to_the_current_state_sets_no_timer() {
 #[tokio::test]
 async fn removal_redaction_by_command_not_by_unban() {
     let mut t = T::new("mode = \"count\"\ncount = 5\nredact_on_removal = true\nredact_challenge = false");
-    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.e.room_mut(&room()).powers =
+        Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
     t.feed(vec![join("@u:x", "$j", None)]).await;
     t.feed(vec![text("@u:x", "$m1", "spam")]).await;
     t.feed(vec![text(ADMIN, "$c", ".hallpass kick @u:x")]).await;
@@ -6092,7 +6106,8 @@ async fn removal_redaction_by_command_not_by_unban() {
 
     // The bot's own leave event leaves a tombstone; a moderator's unban later redacts nothing.
     let mut t = T::new("mode = \"count\"\ncount = 5\nredact_on_removal = true\nredact_challenge = false");
-    t.e.room_mut(&room()).powers = Some(Powers { kick: true, ban: true, redact: true, send: true });
+    t.e.room_mut(&room()).powers =
+        Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
     t.feed(vec![join("@v:x", "$j", None)]).await;
     t.feed(vec![text("@v:x", "$m1", "hi")]).await;
     t.feed(vec![leave_by(BOT, "@v:x", "$l")]).await;
@@ -6550,4 +6565,709 @@ async fn report_in_control_room_with_no_watched_rooms() {
     let html = String::from_utf8(data.clone()).unwrap();
     assert!(html.contains("Nothing was recorded in this period."), "{html}");
     assert!(html.contains("0 rooms."), "{html}");
+}
+
+fn leave_in(room: &str, user: &str, id: &str) -> Ev {
+    Ev::Member(MemberEv {
+        room: room.try_into().unwrap(),
+        user: user.try_into().unwrap(),
+        sender: user.try_into().unwrap(),
+        event_id: id.try_into().unwrap(),
+        membership: Membership::Leave,
+        prev: Some(Membership::Join),
+        prev_sender: None,
+        displayname: None,
+        ts: now_ms(),
+        from_gap: false,
+        pre_existing: false,
+        state_bot_joined: false,
+    })
+}
+
+fn cross_config(rooms: &[(&str, &str, PolicyLayer)]) -> Config {
+    let mut c = config("name = \"a\"");
+    c.rooms.clear();
+    for (id, name, policy) in rooms {
+        c.rooms.push(RoomConfig {
+            id: (*id).try_into().unwrap(),
+            name: Some((*name).to_owned()),
+            policy: policy.clone(),
+            from_command: false,
+        });
+    }
+    c.validate().unwrap();
+    c
+}
+
+#[tokio::test]
+async fn cross_room_pass_modes_unwatched_and_non_transitive() {
+    let ra: OwnedRoomId = "!a:x".try_into().unwrap();
+    let rb: OwnedRoomId = "!b:x".try_into().unwrap();
+    let rc: OwnedRoomId = "!c:x".try_into().unwrap();
+    let rd: OwnedRoomId = "!d:x".try_into().unwrap();
+    let re: OwnedRoomId = "!e:x".try_into().unwrap();
+    let unwatched: OwnedRoomId = "!unwatched:x".try_into().unwrap();
+
+    let c = cross_config(&[
+        ("!a:x", "a", PolicyLayer::default()),
+        ("!b:x", "b", PolicyLayer { cross_room_pass: Some(crate::config::CrossRoomPass::All), ..Default::default() }),
+        (
+            "!c:x",
+            "c",
+            PolicyLayer {
+                cross_room_pass: Some(crate::config::CrossRoomPass::Allow),
+                cross_room_rooms: Some(vec![rb.clone()]),
+                ..Default::default()
+            },
+        ),
+        (
+            "!d:x",
+            "d",
+            PolicyLayer {
+                cross_room_pass: Some(crate::config::CrossRoomPass::Deny),
+                cross_room_rooms: Some(vec![ra.clone()]),
+                ..Default::default()
+            },
+        ),
+        ("!e:x", "e", PolicyLayer::default()),
+    ]);
+    let mut t = T::with_config(c);
+    let u = uid("@u:x");
+
+    t.e.store.add_passed(&unwatched, &u, now_ms()).unwrap();
+    t.feed(vec![join_in("!b:x", "@u:x", "$jb0")]).await;
+    assert!(t.e.entries.contains_key(&(rb.clone(), u.clone())), "unwatched source room must not exempt");
+
+    t.feed(vec![join_in("!a:x", "@u:x", "$ja1"), text_in("!a:x", "@u:x", "$ma1", "hi")]).await;
+    assert!(t.e.store.is_passed(&ra, &u).unwrap());
+    assert!(!t.e.entries.contains_key(&(rb.clone(), u.clone())), "b trusts a and auto-passes");
+    assert!(!t.e.store.is_passed(&rb, &u).unwrap(), "cross-room pass must not record passed in b");
+
+    t.feed(vec![join_in("!c:x", "@u:x", "$jc1")]).await;
+    assert!(t.e.entries.contains_key(&(rc, u.clone())), "c only trusts b, must not chain from a");
+
+    t.feed(vec![join_in("!d:x", "@u:x", "$jd1")]).await;
+    assert!(t.e.entries.contains_key(&(rd, u.clone())), "d denies a");
+
+    t.feed(vec![join_in("!e:x", "@u:x", "$je1")]).await;
+    assert!(t.e.entries.contains_key(&(re, u.clone())), "e has cross_room_pass off");
+}
+
+#[tokio::test]
+async fn cross_room_live_propagation_tombstone_and_force_ban() {
+    let ra: OwnedRoomId = "!a:x".try_into().unwrap();
+    let rb: OwnedRoomId = "!b:x".try_into().unwrap();
+    let rc: OwnedRoomId = "!c:x".try_into().unwrap();
+    let rd: OwnedRoomId = "!d:x".try_into().unwrap();
+
+    let all_layer = |tpl: Option<&str>| PolicyLayer {
+        cross_room_pass: Some(crate::config::CrossRoomPass::All),
+        cross_room_pass_template: tpl.map(str::to_owned),
+        ..Default::default()
+    };
+    let c = cross_config(&[
+        ("!a:x", "a", PolicyLayer::default()),
+        ("!b:x", "b", all_layer(Some("Welcome {user}, verified in {from_room}!"))),
+        ("!c:x", "c", all_layer(None)),
+        ("!d:x", "d", all_layer(None)),
+    ]);
+    let mut t = T::with_config(c);
+    let u = uid("@u:x");
+
+    t.feed(vec![
+        join_in("!a:x", "@u:x", "$ja"),
+        join_in("!b:x", "@u:x", "$jb"),
+        join_in("!c:x", "@u:x", "$jc"),
+        join_in("!d:x", "@u:x", "$jd"),
+    ])
+    .await;
+    t.e.flush_challenges();
+    t.take();
+
+    t.feed(vec![leave_in("!c:x", "@u:x", "$lc")]).await;
+    assert!(t.e.entries.get(&(rc.clone(), u.clone())).unwrap().p.left_at.is_some());
+
+    t.e.entries.get_mut(&(rd.clone(), u.clone())).unwrap().p.extra.force_ban = true;
+
+    t.feed(vec![text_in("!a:x", "@u:x", "$ma", "hello")]).await;
+    t.e.flush_challenges();
+    let reqs = t.take();
+
+    assert!(t.e.store.is_passed(&ra, &u).unwrap());
+    assert!(!t.e.entries.contains_key(&(rb.clone(), u.clone())), "b auto-passed");
+    assert!(!t.e.store.is_passed(&rb, &u).unwrap(), "no transitive passed row in b");
+    assert_eq!(t.e.store.stats(Some(&rb)).unwrap().get("passed").copied().unwrap_or(0), 1);
+    assert_eq!(welcomes(&reqs), vec![("Welcome @u:x, verified in a!".to_owned(), vec!["@u:x".to_owned()])]);
+    assert!(!t.e.entries.contains_key(&(rc.clone(), u.clone())), "tombstone in c dropped");
+    assert!(t.e.entries.contains_key(&(rd, u.clone())), "force_ban in d must not be auto-passed");
+
+    t.feed(vec![join_in("!c:x", "@u:x", "$jc2")]).await;
+    assert!(!t.e.entries.contains_key(&(rc, u)), "rejoin to c is exempt via a");
+}
+
+#[tokio::test]
+async fn cross_room_greeting_grouping_dry_run_leave_and_cooldown() {
+    let ra: OwnedRoomId = "!a:x".try_into().unwrap();
+    let rb: OwnedRoomId = "!b:x".try_into().unwrap();
+    let rc: OwnedRoomId = "!c:x".try_into().unwrap();
+    let rd: OwnedRoomId = "!d:x".try_into().unwrap();
+
+    let c = cross_config(&[
+        ("!a:x", "alpha", PolicyLayer::default()),
+        ("!b:x", "beta", PolicyLayer::default()),
+        (
+            "!c:x",
+            "gamma",
+            PolicyLayer {
+                cross_room_pass: Some(crate::config::CrossRoomPass::All),
+                cross_room_pass_template: Some("Hi {user} from {from_room}".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "!d:x",
+            "delta",
+            PolicyLayer {
+                cross_room_pass: Some(crate::config::CrossRoomPass::All),
+                cross_room_pass_template: Some("Hi {user} from {from_room}".into()),
+                dry_run: Some(true),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let mut t = T::with_config(c);
+    let now = now_ms();
+    t.e.store.add_passed(&ra, &uid("@u1:x"), now).unwrap();
+    t.e.store.add_passed(&rb, &uid("@u2:x"), now).unwrap();
+    t.e.store.add_passed(&ra, &uid("@u3:x"), now).unwrap();
+
+    t.feed(vec![
+        join_in("!c:x", "@u1:x", "$j1"),
+        join_in("!c:x", "@u2:x", "$j2"),
+        join_in("!c:x", "@u3:x", "$j3"),
+        leave_in("!c:x", "@u3:x", "$l3"),
+        join_in("!d:x", "@u1:x", "$jd1"),
+    ])
+    .await;
+    t.e.flush_challenges();
+    let got = welcomes(&t.take());
+    assert_eq!(
+        got,
+        vec![
+            ("Hi @u1:x from alpha".to_owned(), vec!["@u1:x".to_owned()]),
+            ("Hi @u2:x from beta".to_owned(), vec!["@u2:x".to_owned()]),
+        ]
+    );
+    assert!(!t.e.entries.contains_key(&(rc, uid("@u1:x"))));
+    assert!(!t.e.entries.contains_key(&(rd, uid("@u1:x"))));
+
+    t.feed(vec![leave_in("!c:x", "@u1:x", "$l1"), join_in("!c:x", "@u1:x", "$j1b")]).await;
+    t.e.flush_challenges();
+    assert!(welcomes(&t.take()).is_empty(), "cooldown stops leave/rejoin greeting spam");
+}
+
+#[tokio::test]
+async fn cross_room_commands_resolve_names_preview_and_forget_hint() {
+    let ra: OwnedRoomId = "!a:x".try_into().unwrap();
+    let rb: OwnedRoomId = "!b:x".try_into().unwrap();
+    let c = cross_config(&[("!a:x", "lobby", PolicyLayer::default()), ("!b:x", "dev", PolicyLayer::default())]);
+    let mut t = T::with_config(c);
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c1", ".hallpass crosspass dev allow lobby")]).await;
+    let p = t.e.policy(&rb);
+    assert_eq!(p.cross_room_pass, crate::config::CrossRoomPass::Allow);
+    assert!(p.cross_room_rooms.contains(&ra));
+    t.take();
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c2", ".hallpass crossrooms dev -lobby")]).await;
+    assert!(!t.e.policy(&rb).cross_room_rooms.contains(&ra));
+    t.take();
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c3", ".hallpass crossrooms dev +lobby")]).await;
+    assert!(t.e.policy(&rb).cross_room_rooms.contains(&ra));
+    t.take();
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c4", ".hallpass crossmsg dev \"Welcome {user} from {from_room}\"")])
+        .await;
+    t.take();
+
+    t.feed(vec![text_in("!control:x", ADMIN, "$c5", ".hallpass preview dev crossmsg")]).await;
+    let replies = notices(&t.take());
+    assert!(replies.iter().any(|(_, b)| b.contains("Welcome @admin:x from lobby")), "{replies:?}");
+
+    t.e.store.add_passed(&ra, &uid("@u:x"), now_ms()).unwrap();
+    t.feed(vec![text_in("!control:x", ADMIN, "$c6", ".hallpass forget dev @u:x")]).await;
+    let replies = notices(&t.take());
+    assert!(replies.iter().any(|(_, b)| b.contains("passed in lobby")), "{replies:?}");
+
+    t.feed(vec![text_in("!b:x", ADMIN, "$c7", ".hallpass crossrooms lobby")]).await;
+    assert_eq!(t.e.policy(&rb).cross_room_rooms, std::collections::HashSet::from([ra]));
+}
+
+#[tokio::test]
+async fn invite_batch_keeps_room_awaiting_not_synced() {
+    let mut t = T::new("name = \"lobby\"");
+    t.feed(vec![Ev::Invited { room: room(), inviter: Some(uid(ADMIN)), direct: false }]).await;
+    assert_eq!(t.e.rooms.get(&room()).map(|st| st.seen), Some(Seen::Awaiting));
+}
+
+#[tokio::test]
+async fn cross_room_propagate_skips_removing_and_mod_kicked_and_exempt() {
+    let rb: OwnedRoomId = "!b:x".try_into().unwrap();
+    let c = cross_config(&[
+        ("!a:x", "a", PolicyLayer::default()),
+        (
+            "!b:x",
+            "b",
+            PolicyLayer {
+                cross_room_pass: Some(crate::config::CrossRoomPass::All),
+                cross_room_pass_template: Some("Welcome {user} from {from_room}!".into()),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let mut t = T::with_config(c);
+    let u = uid("@u:x");
+
+    t.feed(vec![join_in("!a:x", "@u:x", "$ja"), join_in("!b:x", "@u:x", "$jb")]).await;
+    t.e.entries.get_mut(&(rb.clone(), u.clone())).unwrap().p.extra.fail_reason = Some("kicked by @mod:x".into());
+    t.feed(vec![text_in("!a:x", "@u:x", "$ma", "hi")]).await;
+    t.e.flush_challenges();
+    assert!(t.e.entries.contains_key(&(rb.clone(), u.clone())), "mod-kicked entry must not be auto-passed");
+    assert!(welcomes(&t.take()).is_empty());
+
+    let u2 = uid("@u2:x");
+    t.feed(vec![join_in("!a:x", "@u2:x", "$ja2"), join_in("!b:x", "@u2:x", "$jb2")]).await;
+    t.feed(vec![text_in("!control:x", ADMIN, "$ex", ".hallpass exempt a @u2:x")]).await;
+    assert!(t.e.entries.contains_key(&(rb, u2)), "exempt must stay room-scoped");
+}
+
+#[tokio::test]
+async fn cross_room_pass_releases_a_timed_out_user() {
+    let rb: OwnedRoomId = "!b:x".try_into().unwrap();
+    let key = (rb.clone(), uid("@u:x"));
+    // (phase, reason, removal, left) -> (still tracked, counted as a kick)
+    let timed_out = format!("{TIMED_OUT} 5m");
+    for (phase, reason, removal, left, want) in [
+        (Phase::Verifying, timed_out.as_str(), RemoveState::Idle, false, (false, 0)),
+        (Phase::Idle, timed_out.as_str(), RemoveState::Idle, false, (false, 0)),
+        (Phase::Removing, timed_out.as_str(), RemoveState::Sending, false, (true, 0)),
+        (Phase::Verifying, "kicked by @mod:x", RemoveState::Idle, false, (true, 0)),
+        (Phase::Idle, timed_out.as_str(), RemoveState::Landed, true, (false, 1)),
+    ] {
+        let mut t = T::with_config(cross_config(&[("!a:x", "a", PolicyLayer::default()), ("!b:x", "b", cross_all())]));
+        t.feed(vec![join_in("!a:x", "@u:x", "$ja"), join_in("!b:x", "@u:x", "$jb")]).await;
+        let e = t.e.entries.get_mut(&key).unwrap();
+        e.phase = phase;
+        e.p.extra.fail_reason = Some(reason.into());
+        e.p.extra.removal = removal;
+        e.p.left_at = left.then(now_ms);
+        t.feed(vec![text_in("!a:x", "@u:x", "$ma", "hi")]).await;
+        let got = (t.e.entries.contains_key(&key), t.e.store.kicks_since(&rb, &key.1, 0).unwrap());
+        assert_eq!(got, want, "{phase:?} {reason} {removal:?}");
+    }
+}
+
+#[tokio::test]
+async fn cross_room_forget_notes_remaining_trust_when_local_removed() {
+    let ra: OwnedRoomId = "!a:x".try_into().unwrap();
+    let rb: OwnedRoomId = "!b:x".try_into().unwrap();
+    let c = cross_config(&[
+        ("!a:x", "lobby", PolicyLayer::default()),
+        ("!b:x", "dev", PolicyLayer { cross_room_pass: Some(crate::config::CrossRoomPass::All), ..Default::default() }),
+    ]);
+    let mut t = T::with_config(c);
+    let u = uid("@u:x");
+    let now = now_ms();
+    t.e.store.add_passed(&ra, &u, now).unwrap();
+    t.e.store.add_passed(&rb, &u, now).unwrap();
+    t.feed(vec![text_in("!control:x", ADMIN, "$f1", ".hallpass forget dev @u:x")]).await;
+    let replies = notices(&t.take());
+    assert!(replies.iter().any(|(_, b)| b.contains("still trusted via lobby")), "{replies:?}");
+}
+
+#[tokio::test]
+async fn flush_challenges_skips_when_disabled_or_notify_off() {
+    let mut t = T::new("notify = true");
+    t.feed(vec![join_in("!room:x", "@u:x", "$j1")]).await;
+    t.feed(vec![text_in("!control:x", ADMIN, "$off", ".hallpass welcome off")]).await;
+    t.take();
+    t.e.flush_challenges();
+    assert!(!t.take().iter().any(|r| matches!(r, Request::Challenge { .. })));
+}
+
+#[tokio::test]
+async fn leave_dry_run_rearms_verifying_timeout_without_notice() {
+    let mut t = T::new("dry_run = true");
+    let u = uid("@u:x");
+    t.feed(vec![join_in("!room:x", "@u:x", "$j1")]).await;
+    let key = (room(), u.clone());
+    let e = t.e.entries.get_mut(&key).unwrap();
+    e.phase = Phase::Verifying;
+    e.p.extra.fail_reason = Some(format!("{TIMED_OUT} 5m"));
+    e.p.challenge_event_id = None;
+    t.e.leave_dry_run(&room());
+    let e = t.e.entries.get(&key).unwrap();
+    assert_eq!(e.phase, Phase::Idle);
+    assert!(e.p.extra.fail_reason.is_none());
+}
+
+fn cross_all() -> PolicyLayer {
+    PolicyLayer { cross_room_pass: Some(crate::config::CrossRoomPass::All), ..Default::default() }
+}
+
+#[tokio::test]
+async fn a_ban_revokes_the_pass_other_rooms_trust_and_a_kick_does_not() {
+    let (ra, rb): (OwnedRoomId, OwnedRoomId) = ("!a:x".try_into().unwrap(), "!b:x".try_into().unwrap());
+    let mut t = T::with_config(cross_config(&[("!a:x", "a", PolicyLayer::default()), ("!b:x", "b", cross_all())]));
+    for (user, membership, trusted) in [("@banned:x", Membership::Ban, false), ("@kicked:x", Membership::Leave, true)] {
+        let u = uid(user);
+        let id = |s: &str| format!("${s}-{}", u.localpart());
+        t.feed(vec![join_in("!a:x", user, &id("ja")), text_in("!a:x", user, &id("m"), "hi")]).await;
+        assert!(t.e.store.is_passed(&ra, &u).unwrap());
+        let Ev::Member(mut out) = leave_in("!a:x", user, &id("out")) else { unreachable!() };
+        out.sender = uid("@mod:x");
+        out.membership = membership;
+        t.feed(vec![Ev::Member(out)]).await;
+        assert_eq!(t.e.store.is_passed(&ra, &u).unwrap(), trusted, "{user}");
+        t.feed(vec![join_in("!b:x", user, &id("jb"))]).await;
+        assert_eq!(t.e.entries.contains_key(&(rb.clone(), u)), !trusted, "{user}");
+    }
+}
+
+#[tokio::test]
+async fn exempting_a_pending_user_records_no_pass() {
+    let (ra, rb): (OwnedRoomId, OwnedRoomId) = ("!a:x".try_into().unwrap(), "!b:x".try_into().unwrap());
+    let mut t = T::with_config(cross_config(&[("!a:x", "a", PolicyLayer::default()), ("!b:x", "b", cross_all())]));
+    let u = uid("@u:x");
+    t.feed(vec![join_in("!a:x", "@u:x", "$ja"), text_in("!control:x", ADMIN, "$ex", ".hallpass exempt a @u:x")]).await;
+    assert!(!t.e.entries.contains_key(&(ra.clone(), u.clone())));
+    assert!(!t.e.store.is_passed(&ra, &u).unwrap());
+    t.feed(vec![join_in("!b:x", "@u:x", "$jb")]).await;
+    assert!(t.e.entries.contains_key(&(rb, u)), "an exemption in a is not a pass");
+}
+
+#[tokio::test]
+async fn cross_room_settings_without_effect_say_so() {
+    let mut t = T::with_config(cross_config(&[("!a:x", "a", PolicyLayer::default())]));
+    for (id, cmd, note) in [
+        ("$1", "crossmsg a \"hi {user}\"", Some("cross_room_pass is off")),
+        ("$2", "crosspass a allow", Some("cross_room_rooms is empty")),
+        ("$3", "crosspass a all", None),
+        ("$4", "crosspass a off", None),
+    ] {
+        t.take();
+        t.feed(vec![text_in("!control:x", ADMIN, id, &format!(".hallpass {cmd}"))]).await;
+        let replies = notices(&t.take());
+        match note {
+            Some(n) => assert!(replies.iter().any(|(_, b)| b.contains(n)), "{cmd}: {replies:?}"),
+            None => assert!(replies.iter().all(|(_, b)| !b.contains("note:")), "{cmd}: {replies:?}"),
+        }
+    }
+}
+
+const REACT: &str = "mode = \"react\"\nemoji = \"rocket\"";
+
+fn react(user: &str, id: &str, on: &str, key: &str) -> Ev {
+    Ev::Message(MessageEv {
+        room: room(),
+        sender: uid(user),
+        event_id: eid(id),
+        ts: now_ms(),
+        event_type: "m.reaction".into(),
+        msgtype: None,
+        body: Some(key.into()),
+        is_edit: false,
+        utd: false,
+        reacts_to: Some(eid(on)),
+    })
+}
+
+/// The users of each voice request.
+fn voiced(reqs: &[Request]) -> Vec<Vec<String>> {
+    reqs.iter()
+        .filter_map(|r| match r {
+            Request::GiveVoice { users, .. } => Some(users.iter().map(ToString::to_string).collect()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn voice_result(users: &[&str], result: Result<(), Failure>) -> ActionResult {
+    let users: Vec<OwnedUserId> = users.iter().map(|u| uid(u)).collect();
+    ActionResult::VoiceGiven { room: room(), users: users.clone(), result: result.map(|()| users) }
+}
+
+fn levels_from(content: serde_json::Value) -> RoomPowerLevels {
+    let content: matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsEventContent =
+        serde_json::from_value(content).unwrap();
+    let rules = matrix_sdk::ruma::RoomVersionId::V11.rules().unwrap().authorization;
+    RoomPowerLevels::new(
+        matrix_sdk::ruma::events::room::power_levels::RoomPowerLevelsSource::Original(content),
+        &rules,
+        vec![],
+    )
+}
+
+#[tokio::test]
+async fn react_mode_shares_notices_only_in_a_raid() {
+    let joins = |n: usize| -> Vec<Ev> { (0..n).map(|i| join(&format!("@u{i}:x"), &format!("$j{i}"), None)).collect() };
+    let mut t = T::new(REACT);
+    t.feed(joins(MAX_CODE_NOTICES_PER_WINDOW)).await;
+    let own = challenges(&t.run(0));
+    assert_eq!(own.len(), 2, "{own:?}");
+    assert!(own.iter().all(|(n, mention, body)| *n == 1 && *mention && body.contains("the rocket emoji")));
+
+    let mut t = T::new(REACT);
+    set_cap(&mut t, 1000);
+    t.feed(joins(60)).await;
+    let shared = challenges(&t.run(0));
+    assert_eq!(shared.iter().map(|c| c.0).collect::<Vec<_>>(), vec![25, 25]);
+    assert!(shared.iter().all(|c| c.1 && c.2.lines().count() == 25), "one line per user, all mentioned");
+    assert_eq!(challenges(&t.run(0)).iter().map(|c| c.0).collect::<Vec<_>>(), vec![10]);
+}
+
+#[tokio::test]
+async fn a_shared_react_notice_is_per_user_and_goes_with_its_last_one() {
+    let mut t = T::new("mode = \"react\"");
+    t.e.room_mut(&room()).powers =
+        Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
+    let users = ["@a:x", "@b:x", "@c:x"];
+    t.feed(users.iter().zip(["$a", "$b", "$c"]).map(|(u, id)| join(u, id, None)).collect()).await;
+    for (u, emoji) in users.iter().zip(["rocket", "eyes", "eyes"]) {
+        t.e.entries.get_mut(&T::key(u)).unwrap().p.code = Some(emoji.into());
+    }
+    assert_eq!(challenges(&t.run(0)).len(), 1);
+    t.e.on_result(sent(&t, &users, Some("$n")));
+    t.feed(vec![react("@a:x", "$r1", "$n", "\u{1F440}")]).await;
+    assert!(t.pending("@a:x").is_some(), "another user's emoji does not pass");
+    t.feed(vec![react("@a:x", "$r2", "$n", "\u{1F680}"), react("@b:x", "$r3", "$n", "\u{1F440}")]).await;
+    assert!(t.pending("@a:x").is_none() && t.pending("@b:x").is_none());
+    assert!(!redacts(&t.run(0), "$n"), "the last user still needs it");
+    t.feed(vec![react("@c:x", "$r4", "$n", "\u{1F440}")]).await;
+    assert!(redacts(&t.run(0), "$n"));
+}
+
+#[tokio::test]
+async fn right_reaction_deletes_the_notice_and_gives_voice() {
+    let mut t = T::joined(REACT).await;
+    t.e.room_mut(&room()).powers =
+        Some(Powers { kick: true, ban: true, redact: true, send: true, voice: true, reactions: true });
+    t.run(0);
+    t.e.on_result(sent(&t, &["@u:x"], Some("$n")));
+    t.feed(vec![react("@u:x", "$r1", "$n", "\u{1F440}"), react("@u:x", "$r2", "$else", "\u{1F680}")]).await;
+    assert!(voiced(&t.run(0)).is_empty() && t.pending("@u:x").is_some());
+    t.feed(vec![react("@u:x", "$r3", "$n", "\u{1F680}")]).await;
+    let reqs = t.run(0);
+    assert!(t.pending("@u:x").is_none() && redacts(&reqs, "$n"));
+    assert_eq!(voiced(&reqs), vec![vec!["@u:x".to_owned()]]);
+    assert!(removes(&t.lapse()).is_empty());
+}
+
+#[tokio::test]
+async fn passes_during_a_voice_request_go_in_the_next_one() {
+    let mut t = T::new(REACT);
+    t.feed(vec![join("@a:x", "$a", None), join("@b:x", "$b", None)]).await;
+    t.feed(vec![react("@a:x", "$r1", "$n", "\u{1F680}")]).await;
+    assert_eq!(voiced(&t.run(0)), vec![vec!["@a:x".to_owned()]]);
+    t.feed(vec![react("@b:x", "$r2", "$n", "\u{1F680}")]).await;
+    assert!(voiced(&t.run(0)).is_empty(), "one request at a time");
+    t.e.on_result(voice_result(&["@a:x"], Ok(())));
+    assert_eq!(voiced(&t.run(0)), vec![vec!["@b:x".to_owned()]]);
+    t.e.on_result(voice_result(&["@b:x"], Ok(())));
+    assert!(voiced(&t.run(0)).is_empty());
+}
+
+#[tokio::test]
+async fn failed_voice_is_retried_and_survives_a_restart() {
+    let dir = TempDir::new("voice-due");
+    let mut t = T::on(&dir.db(), REACT);
+    t.feed(vec![join("@u:x", "$j", None), react("@u:x", "$r", "$n", "\u{1F680}")]).await;
+    assert_eq!(voiced(&t.run(0)).len(), 1);
+    t.e.on_result(voice_result(&["@u:x"], Err(Failure::Permanent("HTTP 403".into()))));
+    assert!(voiced(&t.run(0)).is_empty(), "waits before the retry");
+    assert!(t.e.next_wake() <= Duration::from_secs(30));
+    t.e.room_mut(&room()).voice.retry_at = Some(Instant::now());
+    assert_eq!(voiced(&t.run(0)).len(), 1);
+    // A retry due in a room that left mode react must not keep the loop awake.
+    t.e.on_result(voice_result(&["@u:x"], Err(lost("down", true))));
+    t.feed(vec![text(ADMIN, "$c", ".hallpass mode any")]).await;
+    t.e.room_mut(&room()).voice.retry_at = Some(Instant::now());
+    assert!(voiced(&t.run(0)).is_empty() && t.e.rooms[&room()].voice.retry_at.is_none());
+    t.feed(vec![text(ADMIN, "$c2", ".hallpass unset mode")]).await;
+    drop(t);
+
+    let mut t = T::on(&dir.db(), REACT);
+    assert_eq!(voiced(&t.run(0)), vec![vec!["@u:x".to_owned()]]);
+    // A ban ends the claim; a leave would not.
+    t.e.on_result(voice_result(&["@u:x"], Err(lost("down", true))));
+    t.feed(vec![leave("@u:x", "$l")]).await;
+    assert_eq!(t.e.store.voice_due(&room()).unwrap().len(), 1);
+    t.feed(vec![ban_by("@mod:x", "@u:x", "$b")]).await;
+    assert!(t.e.store.voice_due(&room()).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn exempt_joiners_get_voice_unless_they_have_it() {
+    let mut t = T::new(&format!("{REACT}\nallow_servers = [\"ok\"]"));
+    t.e.test.powers.insert(uid("@voiced:x"), 2);
+    t.feed(vec![join("@friend:ok", "$a", None), join("@voiced:x", "$b", None)]).await;
+    assert_eq!(voiced(&t.run(0)), vec![vec!["@friend:ok".to_owned()]]);
+}
+
+#[tokio::test]
+async fn no_voice_in_other_modes_or_dry_run() {
+    let mut t = T::joined("").await;
+    t.feed(vec![text("@u:x", "$m", "hi")]).await;
+    assert!(t.pending("@u:x").is_none() && voiced(&t.run(0)).is_empty());
+
+    let mut t = T::joined(&format!("{REACT}\ndry_run = true")).await;
+    t.feed(vec![react("@u:x", "$r", "$n", "\u{1F680}")]).await;
+    assert!(t.pending("@u:x").is_none() && voiced(&t.run(0)).is_empty());
+}
+
+#[tokio::test]
+async fn mute_is_for_admins_and_waits_for_pending_joiners() {
+    let mutes = |reqs: &[Request]| -> Vec<bool> {
+        reqs.iter().filter_map(|r| if let Request::SetMute { on, .. } = r { Some(*on) } else { None }).collect()
+    };
+    let mut t = T::new("");
+    t.e.test.powers.insert(uid("@mod:x"), 50);
+    t.feed(vec![text("@mod:x", "$c1", ".hallpass mute on")]).await;
+    let reqs = t.take();
+    assert!(mutes(&reqs).is_empty() && notices(&reqs)[0].1.contains("only bot admins"));
+
+    t.feed(vec![join("@u:x", "$j", None), text(ADMIN, "$c2", ".hallpass mute on")]).await;
+    let reqs = t.take();
+    assert!(mutes(&reqs).is_empty() && notices(&reqs).iter().any(|(_, b)| b.contains("1 pending")));
+    assert_eq!(t.e.policy(&room()).mode, Mode::Any);
+
+    t.feed(vec![text("@u:x", "$m", "hi"), text(ADMIN, "$c3", ".hallpass mute on")]).await;
+    assert_eq!(mutes(&t.take()), vec![true]);
+    assert_eq!(t.e.policy(&room()).mode, Mode::React);
+    t.e.on_result(ActionResult::MuteSet {
+        room: room(),
+        on: true,
+        reply_room: room(),
+        result: Err(Failure::Permanent("HTTP 403: Forbidden".into())),
+    });
+    assert!(notices(&t.take())[0].1.contains("not changed: HTTP 403"));
+
+    t.feed(vec![text(ADMIN, "$c4", ".hallpass mute off")]).await;
+    assert_eq!(mutes(&t.take()), vec![false]);
+}
+
+#[tokio::test]
+async fn react_mode_reports_levels_that_stop_it() {
+    let mut t = T::new(REACT);
+    let muted = |bot: i64, reaction: i64| {
+        levels_from(serde_json::json!({
+            "users": {BOT: bot}, "events_default": 1,
+            "events": {"m.reaction": reaction, "m.room.power_levels": 100}
+        }))
+    };
+    for (pl, missing) in [
+        (muted(100, 0), vec![]),
+        (muted(50, 0), vec![CHANGE_LEVELS]),
+        (muted(100, 1), vec![GET_REACTIONS]),
+        (levels_from(serde_json::json!({"users": {BOT: 50}})), vec![]),
+    ] {
+        t.e.test.room_power_levels.insert(room(), pl);
+        t.e.on_power_levels(&room()).await;
+        assert_eq!(t.e.rooms[&room()].missing, missing);
+    }
+    assert!(!t.e.builtin_notice(&room(), Mode::React).contains("given voice"));
+    t.e.test.room_power_levels.insert(room(), muted(100, 0));
+    t.e.on_power_levels(&room()).await;
+    assert!(t.e.builtin_notice(&room(), Mode::React).contains("given voice"));
+}
+
+#[tokio::test]
+async fn voice_neither_exempts_nor_makes_a_trusted_inviter() {
+    let mut t = T::new(REACT);
+    t.e.test.powers.insert(uid("@voiced:x"), 1);
+    t.e.test.powers.insert(uid("@mod:x"), 50);
+    let invited = |user: &str, id: &str, by: &str| {
+        let Ev::Member(mut m) = join(user, id, Some(Membership::Invite)) else { unreachable!() };
+        m.prev_sender = Some(uid(by));
+        Ev::Member(m)
+    };
+    t.feed(vec![
+        join("@voiced:x", "$a", None),
+        invited("@bot2:x", "$b", "@voiced:x"),
+        invited("@friend:x", "$c", "@mod:x"),
+    ])
+    .await;
+    assert!(t.pending("@voiced:x").is_some() && t.pending("@bot2:x").is_some());
+    assert!(t.pending("@friend:x").is_none());
+
+    let pl = levels_from(serde_json::json!({"users": {BOT: 100, "@voiced:x": 1, "@bot2:x": 2}, "events_default": 1}));
+    t.e.test.room_power_levels.insert(room(), pl);
+    t.e.on_power_levels(&room()).await;
+    assert!(t.pending("@voiced:x").is_some(), "voice is not a promotion");
+    assert!(t.pending("@bot2:x").is_none());
+}
+
+#[tokio::test]
+async fn a_muted_room_keeps_the_mode_that_gives_voice() {
+    let levels = |default: i64| {
+        levels_from(serde_json::json!({"users": {BOT: 100}, "events_default": default, "events": {"m.reaction": 0}}))
+    };
+    let mut t = T::new("");
+    t.feed(vec![text(ADMIN, "$c0", ".hallpass mode react rocket")]).await;
+    t.e.test.room_power_levels.insert(room(), levels(1));
+    t.e.on_power_levels(&room()).await;
+    let stored = t.e.store.overrides(&room()).unwrap();
+    t.take();
+    for (i, cmd) in ["mode any", "unset mode", "reset", "dryrun on"].into_iter().enumerate() {
+        t.feed(vec![text(ADMIN, &format!("$m{i}"), &format!(".hallpass {cmd}"))]).await;
+        assert!(notices(&t.take()).iter().any(|(_, b)| b.contains("mute off")), "{cmd}");
+        assert_eq!(t.e.store.overrides(&room()).unwrap(), stored, "{cmd}");
+    }
+    t.feed(vec![text(ADMIN, "$t", ".hallpass timeout 5m")]).await;
+    assert_eq!(t.e.policy(&room()).timeout, Duration::from_secs(300), "other settings still change");
+
+    t.e.test.room_power_levels.insert(room(), levels(0));
+    t.e.on_power_levels(&room()).await;
+    t.feed(vec![text(ADMIN, "$m9", ".hallpass mode any")]).await;
+    assert_eq!(t.e.policy(&room()).mode, Mode::Any);
+}
+
+#[tokio::test]
+async fn turning_checks_off_in_a_muted_room_says_newcomers_stay_muted() {
+    const WARNING: &str = "newcomers stay muted";
+    let muted = levels_from(serde_json::json!({"users": {BOT: 100}, "events_default": 1, "events": {"m.reaction": 0}}));
+    for (from, cmd) in [(ROOM, "disable"), (ROOM, "disable 5m"), ("!control:x", "dryrun all on")] {
+        for is_muted in [true, false] {
+            let mut t = T::new(REACT);
+            if is_muted {
+                t.e.test.room_power_levels.insert(room(), muted.clone());
+                t.e.on_power_levels(&room()).await;
+            }
+            t.take();
+            t.feed(vec![text_in(from, ADMIN, "$c", &format!(".hallpass {cmd}"))]).await;
+            assert_eq!(notices(&t.take()).iter().any(|(_, b)| b.contains(WARNING)), is_muted, "{cmd}");
+        }
+    }
+
+    // A room added with `watch`, then dropped.
+    let new: OwnedRoomId = "!new:x".try_into().unwrap();
+    let mut t = T::new("");
+    t.e.test.room_power_levels.insert(new.clone(), muted.clone());
+    for (id, cmd) in [("$1", "watch !new:x"), ("$2", "mode !new:x react"), ("$3", "unwatch !new:x")] {
+        t.feed(vec![text_in("!control:x", ADMIN, id, &format!(".hallpass {cmd}"))]).await;
+        t.e.on_power_levels(&new).await;
+    }
+    assert!(notices(&t.take()).iter().any(|(_, b)| b.contains(WARNING)));
+
+    // A reload that takes the mode away.
+    let mut t = T::new(REACT);
+    t.e.test.room_power_levels.insert(room(), muted);
+    t.e.on_power_levels(&room()).await;
+    log_room(&mut t);
+    let mut plain = config("");
+    plain.bot.log_room = Some("!log:x".try_into().unwrap());
+    t.e.reload_config(plain).await.unwrap();
+    t.e.audit.flush().await;
+    assert!(log_lines(&t.take()).iter().any(|b| b.contains(WARNING)));
 }

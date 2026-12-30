@@ -47,9 +47,16 @@ const MIGRATIONS: &[&str] = &[
          FROM stats_events
          WHERE typeof(ts) = 'integer' AND ts >= 0
          GROUP BY ts / 86400000, room_id, kind;",
+    // 8 -> 9: index `passed` by user for cross-room lookups, and refuse older builds
+    // that cannot read `cross_room_*` keys in `overrides`.
+    "CREATE INDEX passed_by_user ON passed(user_id, passed_at DESC, room_id);",
+    // 9 -> 10: users who passed and still have to be given voice (mode `react`). Older builds
+    // cannot read `react` in `pending` and `overrides`; they refuse version 10.
+    "CREATE TABLE voice_due(room_id TEXT NOT NULL, user_id TEXT NOT NULL,
+       PRIMARY KEY(room_id, user_id)) WITHOUT ROWID;",
 ];
 /// The newest schema this build reads.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 10;
 
 /// A joiner who has not yet passed.
 #[derive(Clone, Debug, PartialEq)]
@@ -612,6 +619,21 @@ impl Store {
             > 0)
     }
 
+    /// Rooms where `user` has passed, most recent first. Unparseable room IDs are skipped.
+    pub fn passed_rooms(&self, user: &UserId) -> Result<Vec<OwnedRoomId>> {
+        let mut stmt = self.conn.prepare("SELECT room_id FROM passed WHERE user_id = ?1 ORDER BY passed_at DESC")?;
+        let rows = stmt.query_map([user.as_str()], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let room = row?;
+            match OwnedRoomId::try_from(room.as_str()) {
+                Ok(id) => out.push(id),
+                Err(e) => tracing::warn!(room, error = %e, "skipping an unreadable passed room row"),
+            }
+        }
+        Ok(out)
+    }
+
     pub fn is_exempt(&self, room: &RoomId, user: &UserId) -> Result<bool> {
         Ok(self
             .conn
@@ -736,6 +758,25 @@ impl Store {
         Ok(())
     }
 
+    /// Remember that `user` must be given voice, until `remove_voice_due`.
+    pub fn add_voice_due(&self, room: &RoomId, user: &UserId) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO voice_due VALUES (?1, ?2)", [room.as_str(), user.as_str()])?;
+        Ok(())
+    }
+
+    pub fn voice_due(&self, room: &RoomId) -> Result<Vec<OwnedUserId>> {
+        let mut stmt = self.conn.prepare("SELECT user_id FROM voice_due WHERE room_id = ?1")?;
+        let rows = stmt.query_map([room.as_str()], |r| r.get::<_, String>(0))?;
+        let ids = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(ids.into_iter().filter_map(|u| OwnedUserId::try_from(u).ok()).collect())
+    }
+
+    pub fn remove_voice_due(&self, room: &RoomId, user: &UserId) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM voice_due WHERE room_id = ?1 AND user_id = ?2", [room.as_str(), user.as_str()])?;
+        Ok(())
+    }
+
     /// The rooms added with `watch`, by room ID. A row whose room ID no longer parses is
     /// skipped with a warning and left on disk.
     pub fn watched(&self) -> Result<Vec<WatchedRow>> {
@@ -803,7 +844,11 @@ impl Store {
     }
 
     pub fn remove_watched(&self, room: &RoomId) -> Result<bool> {
-        Ok(self.conn.execute("DELETE FROM watched WHERE room_id = ?1", [room.as_str()])? > 0)
+        let removed = self.conn.execute("DELETE FROM watched WHERE room_id = ?1", [room.as_str()])? > 0;
+        if removed {
+            self.conn.execute("DELETE FROM stats_daily WHERE room_id = ?1 AND kind = 'watched'", [room.as_str()])?;
+        }
+        Ok(removed)
     }
 
     /// How many events of each kind were recorded in one room at or after `since` (ms).
@@ -1151,7 +1196,7 @@ mod tests {
         let r: OwnedRoomId = "!r:example.org".try_into().unwrap();
         let s = Store::open(path).unwrap();
         s.record_stat(1000, &r, "passed").unwrap();
-        s.exec("DROP TABLE stats_daily; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 6;");
+        s.exec("DROP TABLE voice_due; DROP INDEX passed_by_user; DROP TABLE stats_daily; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 6;");
     }
 
     fn backup_path(path: &Path) -> String {
@@ -1299,7 +1344,7 @@ mod tests {
         {
             let s = Store::open(&path).unwrap();
             s.record_stat(1000, &r, "passed").unwrap();
-            s.exec("DROP TABLE stats_daily; DROP TABLE watched; DROP TABLE room_names; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 3;");
+            s.exec("DROP TABLE voice_due; DROP INDEX passed_by_user; DROP TABLE stats_daily; DROP TABLE watched; DROP TABLE room_names; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 3;");
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(version(&s), SCHEMA_VERSION);
@@ -1331,7 +1376,7 @@ mod tests {
         {
             let s = Store::open(&path).unwrap();
             s.add_watched(&r, Some("main"), &by, 1).unwrap();
-            s.exec("DROP TABLE stats_daily; DROP TABLE room_names; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 4;");
+            s.exec("DROP TABLE voice_due; DROP INDEX passed_by_user; DROP TABLE stats_daily; DROP TABLE room_names; DROP INDEX stats_by_room_time; CREATE INDEX stats_by_room ON stats_events(room_id, kind); PRAGMA user_version = 4;");
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(version(&s), SCHEMA_VERSION);
@@ -1453,7 +1498,7 @@ mod tests {
             s.record_stat(86_400_000 * 10 + 2000, &r1, "passed").unwrap();
             s.record_stat(86_400_000 * 11 + 500, &r2, "kicked").unwrap();
             s.exec("INSERT INTO stats_events(ts, room_id, kind) VALUES ('bad', '!r1:example.org', 'passed');");
-            s.exec("DROP TABLE stats_daily; PRAGMA user_version = 7;");
+            s.exec("DROP TABLE voice_due; DROP INDEX passed_by_user; DROP TABLE stats_daily; PRAGMA user_version = 7;");
         }
         let s = Store::open(&path).unwrap();
         assert_eq!(version(&s), SCHEMA_VERSION);
@@ -1513,5 +1558,75 @@ mod tests {
         assert!(!s.in_tx());
         assert!(s.stats(Some(&r1)).unwrap().is_empty());
         assert!(s.daily_stats(&r1, 0, i64::MAX).unwrap().is_empty());
+    }
+
+    #[test]
+    fn v8_database_migrates_to_v9_with_passed_by_user_index() {
+        let dir = TempDir::new("schema-8");
+        let path = dir.db();
+        {
+            let s = Store::open(&path).unwrap();
+            s.exec("DROP TABLE voice_due; DROP INDEX passed_by_user; PRAGMA user_version = 8;");
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(version(&s), SCHEMA_VERSION);
+        let idx: Option<String> = s
+            .conn
+            .query_row("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'passed_by_user'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap();
+        assert_eq!(idx.as_deref(), Some("passed_by_user"));
+    }
+
+    #[test]
+    fn v9_database_gets_the_voice_due_table() {
+        let dir = TempDir::new("schema-9");
+        let path = dir.db();
+        Store::open(&path).unwrap().exec("DROP TABLE voice_due; PRAGMA user_version = 9;");
+        let s = Store::open(&path).unwrap();
+        assert_eq!(version(&s), SCHEMA_VERSION);
+        let r: OwnedRoomId = "!r:x".try_into().unwrap();
+        let u: OwnedUserId = "@u:x".try_into().unwrap();
+        s.add_voice_due(&r, &u).unwrap();
+        s.add_voice_due(&r, &u).unwrap();
+        assert_eq!(s.voice_due(&r).unwrap(), vec![u.clone()]);
+        s.remove_voice_due(&r, &u).unwrap();
+        assert!(s.voice_due(&r).unwrap().is_empty());
+    }
+
+    #[test]
+    fn passed_rooms_orders_by_recent_and_skips_corrupt_ids() {
+        let s = Store::memory().unwrap();
+        let u: OwnedUserId = "@u:example.org".try_into().unwrap();
+        let other: OwnedUserId = "@other:example.org".try_into().unwrap();
+        let r1: OwnedRoomId = "!r1:example.org".try_into().unwrap();
+        let r2: OwnedRoomId = "!r2:example.org".try_into().unwrap();
+        let r3: OwnedRoomId = "!r3:example.org".try_into().unwrap();
+        s.add_passed(&r1, &u, 100).unwrap();
+        s.add_passed(&r2, &u, 300).unwrap();
+        s.add_passed(&r3, &other, 500).unwrap();
+        s.exec("INSERT INTO passed(room_id, user_id, passed_at) VALUES ('not-a-room', '@u:example.org', 200);");
+        assert_eq!(s.passed_rooms(&u).unwrap(), vec![r2, r1]);
+        let sql: String = s
+            .conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'passed_by_user'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(sql.contains("passed_at DESC"), "{sql}");
+    }
+
+    #[test]
+    fn remove_watched_clears_watched_marker() {
+        let s = Store::memory().unwrap();
+        let r: OwnedRoomId = "!r:example.org".try_into().unwrap();
+        let by: OwnedUserId = "@admin:example.org".try_into().unwrap();
+        s.add_watched(&r, Some("r"), &by, 1).unwrap();
+        s.mark_watched(&r, 10).unwrap();
+        assert_eq!(s.first_stat_day(&r).unwrap(), Some(10));
+        assert!(s.remove_watched(&r).unwrap());
+        assert_eq!(s.first_stat_day(&r).unwrap(), None);
     }
 }

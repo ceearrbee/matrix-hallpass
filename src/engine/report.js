@@ -264,15 +264,16 @@
         pass.push(pass[pass.length - 1] + g(c, 'passed'));
         done.push(done[done.length - 1] + outcomes(c));
       }
-      let d = '', pen = 'M';
+      let d = '', pen = 'M', pts = 0;
       bs.forEach((b, i) => {
         const k = b.start - lo + 1, n = done[k] - done[k - 7];
         if (!n) { pen = 'M'; return; }
         const r = (100 * (pass[k] - pass[k - 7])) / n;
         d += `${pen}${(padL + (i + 0.5) * slot).toFixed(1)} ${(base - (r / 100) * plotH).toFixed(1)} `;
         pen = 'L';
+        pts++;
       });
-      if (d) {
+      if (pts >= 2) {
         trend = true;
         root.append(svg('path', { class: 'trend', d }));
         for (const p of [0, 50, 100]) {
@@ -302,7 +303,7 @@
   // CSV text: raw numbers, quoted fields, and a leading quote on cells a spreadsheet would run as formulas.
   function csv(cols, rows) {
     const field = (c, i) => {
-      let v = c.csv !== undefined ? String(c.csv) : cols[i].num ? (c.v < 0 ? '' : String(c.v)) : c.t !== undefined ? String(c.t) : c.n.textContent;
+      let v = c.csv !== undefined ? String(c.csv) : cols[i].num ? (c.v < 0 ? '' : String(c.v)) : String(c.t ?? '');
       if (/^[=+\-@\t\r]/.test(v)) v = "'" + v;
       return '"' + v.replace(/"/g, '""') + '"';
     };
@@ -502,7 +503,8 @@
   for (const [id, other] of [['x-from', 'to'], ['x-to', 'from']]) {
     const own = other === 'to' ? 'from' : 'to';
     const take = (e, leaving) => {
-      const d = e.target.value && e.target.validity.valid ? parseDay(e.target.value) : st[own];
+      const raw = e.target.value && e.target.validity.valid ? parseDay(e.target.value) : st[own];
+      const d = Math.max(D.start, Math.min(D.end, raw));
       const crosses = own === 'from' ? d > st.to : d < st.from;
       if (d !== st[own] && (leaving || !crosses)) go({ from: Math.min(d, st[other]), to: Math.max(d, st[other]) });
       else if (leaving) e.target.value = fmtDay(st[own]);
@@ -511,7 +513,11 @@
     $(id).addEventListener('blur', (e) => take(e, true));
   }
   $('x-back').addEventListener('click', () => { if (history.length) { st = history.pop(); render(); } });
-  $('x-reset').addEventListener('click', () => go(initial));
+  $('x-reset').addEventListener('click', () => {
+    if (st.room !== initial.room || st.group !== initial.group || st.from !== initial.from || st.to !== initial.to) {
+      go(initial);
+    }
+  });
 
   render();
   $('static').hidden = true;

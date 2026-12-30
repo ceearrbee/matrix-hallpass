@@ -29,6 +29,7 @@
   <tr><td><code>count</code></td><td><code>count</code> messages or stickers</td><td>Low</td><td>Same group notice behavior; undecryptable E2EE events count.</td></tr>
   <tr><td><code>phrase</code></td><td>Exact <code>phrase</code> (normalized)</td><td>Medium</td><td>Ignores case, spaces, quotes, end punctuation; extra words fail.</td></tr>
   <tr><td><code>code</code></td><td>Random 6-char code</td><td>Higher</td><td>Code can appear inside a sentence; notices capped at 2 per 2s per room.</td></tr>
+  <tr><td><code>react</code></td><td>The named emoji, as a reaction to their notice</td><td>Low</td><td>Up to 2 joiners at once get their own notice, more share one that names each user's emoji; capped at 2 per 2s per room. <code>.hallpass mute &lt;room&gt; on</code> keeps newcomers from posting until they pass; the bot needs the level to change power levels.</td></tr>
 </table>
 
 <h2>Copyable room presets</h2>
@@ -95,7 +96,7 @@ exempt_invited = false   # check joiners even when invited by a moderator</code>
 <p>Full key reference: <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/configuration.org">docs/configuration.org</a>.</p>
 
 <footer>
-  matrix-hallpass 0.1.1-rc3 ·
+  matrix-hallpass 0.1.1-rc4 ·
   <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
 </footer>
 

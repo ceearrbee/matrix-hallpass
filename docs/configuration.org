@@ -61,10 +61,11 @@ When the same setting is set in several places, the later one in this list wins:
 |----------------+---------+--------------------------------------------------------------------|
 | ~enabled~      | ~true~  | whether checks run in this room                                    |
 | ~dry_run~      | ~false~ | dry run for this room only (global ~[bot] dry_run~ still overrides) |
-| ~mode~         | ~"any"~ | ~any~, ~count~, ~phrase~ or ~code~                                 |
+| ~mode~         | ~"any"~ | ~any~, ~count~, ~phrase~, ~code~ or ~react~                        |
 | ~timeout~      | ~10m~   | 10s to 7d                                                          |
 | ~count~        | 3       | 1 to 100 (mode ~count~)                                            |
 | ~phrase~       | none    | needed for mode ~phrase~; up to 200 characters                     |
+| ~emoji~        | none (random) | mode ~react~: thumbs up, red heart, party popper, rocket, eyes, fire, clapping hands, waving hand, star, pizza, rainbow or robot (or the emoji itself) |
 | ~max_attempts~ | 0       | 0 to 100 wrong answers before removal; 0 = no limit                |
 
 ** Notices and templates
@@ -74,24 +75,29 @@ When the same setting is set in several places, the later one in this list wins:
 | ~notice_template~       | built in   | per-joiner notice; up to 2000 bytes; ~{user}~ up to 8 times               |
 | ~group_notice_template~ | built in   | one notice for many joiners at once (a raid); names nobody                |
 | ~pass_template~         | none (off) | posted after someone answers; up to 2000 bytes; ~{user}~ up to 8 times; up to 25 people per message |
+| ~cross_room_pass_template~ | none (off) | posted when someone is exempted or auto-passed via another room; up to 2000 bytes; ~{user}~ and ~{from_room}~ up to 8 times each; up to 25 people per message |
 
 Built-in ~notice_template~ text by mode:
 - ~any~: ~{user}: welcome! Please send a message within {time}, or you will be removed from the room.~
 - ~count~: ~{user}: welcome! Please send {count} messages within {time}, or you will be removed from the room.~
 - ~phrase~: ~{user}: welcome! To stay, send this exact message within {time}: {phrase}~
 - ~code~: ~{user}: welcome! To stay, send the code {code} within {time}.~
+- ~react~: ~Welcome {user}, react to this message with the {emoji} emoji within {time}, or you will be removed from the room.~ (in a muted room: ~... within {time} to be given voice, or ...~)
 
 Built-in ~group_notice_template~ text by mode (for ~any~, ~count~, ~phrase~):
 - ~any~: ~Welcome, new members! Please send a message within {time}, or you will be removed from the room.~
 - ~count~: ~Welcome, new members! Please send {count} messages within {time}, or you will be removed from the room.~
 - ~phrase~: ~Welcome, new members! To stay, send this exact message within {time}: {phrase}~
 
+~{emoji}~ (mode ~react~) and ~{code}~ are the same placeholder.
+
 Template placeholders supported:
-| setting                 | ~{user}~ | ~{time}~ / ~{timeout}~ | ~{code}~ | ~{phrase}~ | ~{count}~ |
-|-------------------------+----------+------------------------+----------+------------+-----------|
-| ~notice_template~       | yes      | yes                    | yes      | yes        | yes       |
-| ~group_notice_template~ | no       | yes                    | no       | yes        | yes       |
-| ~pass_template~         | yes      | no                     | no       | no         | no        |
+| setting                 | ~{user}~ | ~{time}~ / ~{timeout}~ | ~{code}~ | ~{phrase}~ | ~{count}~ | ~{from_room}~ |
+|-------------------------+----------+------------------------+----------+------------+-----------+---------------|
+| ~notice_template~       | yes      | yes                    | yes      | yes        | yes       | no            |
+| ~group_notice_template~ | no       | yes                    | no       | yes        | yes       | no            |
+| ~pass_template~         | yes      | no                     | no       | no         | no        | no            |
+| ~cross_room_pass_template~ | yes   | no                     | no       | no         | no        | yes           |
 
 ** Redaction and removal reasons
 | key                 | default                                   | limits and notes                                                                                 |
@@ -112,12 +118,21 @@ Template placeholders supported:
 ** Exemptions and room nick
 | key                  | default | limits and notes                                                                                       |
 |----------------------+---------+--------------------------------------------------------------------------------------------------------|
-| ~exempt_power_above~ | 0       | 0 to 9007199254740991 (2^53 - 1); joiners with a higher power level skip the check                     |
+| ~exempt_power_above~ | 0       | 0 to 9007199254740991 (2^53 - 1); joiners with a higher power level skip the check. 0 and 1 act the same: level 1 is voice, which the bot gives in muted rooms |
 | ~remember_passed~    | ~true~  | someone who passed once is not checked again                                                           |
+| ~cross_room_pass~    | ~"off"~ | ~off~, ~all~, ~allow~ (whitelist), or ~deny~ (blacklist): trust passes from other watched rooms; non-transitive |
+| ~cross_room_rooms~   | ~[]~    | up to 1000 room IDs used by ~cross_room_pass = "allow"~ or ~"deny"~; supports ~+!id:s~ / ~-!id:s~ (or room names) in Matrix |
 | ~exempt_invited~     | ~true~  | skip joiners invited by someone with power above ~exempt_power_above~; set ~false~ in invite-only rooms |
 | ~allow_users~        | ~[]~    | up to 1000 Matrix IDs; in Matrix, ~set allow_users +@u:s~ / ~-@u:s~ adds/removes without replacing    |
 | ~allow_servers~      | ~[]~    | up to 1000 server names (useful for bridges); supports ~+server~ / ~-server~ in Matrix                 |
 | ~nick~               | none    | the bot's display name in this room; up to 64 bytes, no control characters; see below                  |
+
+*** ~cross_room_pass~
+- Only a check passed in the source room counts. An exemption or a cross-room pass there does not carry over.
+- Passes are recorded only in rooms with ~remember_passed~ on.
+- A ban in the source room drops the pass there. A kick keeps it. ~forget~ drops it by hand.
+- ~unwatch~ on the source room ends the trust.
+- Room moderators can change these settings, so they can learn the names and IDs of other watched rooms, and who passed there. A greeting with ~{from_room}~ shows the source room's name to everyone in the room.
 
 *** ~nick~
 The bot sets its display name in each watched room it has joined to this value (requiring no special power level) and logs ~[Nick]~ or ~[Error] nick~ in the log room.

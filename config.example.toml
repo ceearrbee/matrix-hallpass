@@ -53,13 +53,14 @@ level = "info"      # RUST_LOG overrides
 enabled = true
 # Dry run for this room only (see bot.dry_run).
 dry_run = false
-mode = "any"                # any | count | phrase | code
+mode = "any"                # any | count | phrase | code | react
 timeout = "10m"             # 10s .. 7d
 count = 3                   # mode = "count"
 # phrase = "I agree to the rules"   # mode = "phrase"; compared ignoring case, spacing, quotes
-max_attempts = 0            # wrong phrase/code answers before removal (0 = no limit)
+# emoji = "rocket"          # mode = "react"; default: a random one per joiner
+max_attempts = 0            # wrong phrase/code/emoji answers before removal (0 = no limit)
 notify = true               # post a challenge notice on join
-# notice_template = "{user}: reply with {code} within {timeout}"   # also {time} {phrase} {count}
+# notice_template = "{user}: reply with {code} within {timeout}"   # also {time} {emoji} {phrase} {count}
 # group_notice_template = "Welcome! Please say something within {time}."   # many joiners at once
 # pass_template = "{user}: you're in, welcome!"   # posted after someone answers; default off
 redact_replies = false      # redact the joiner's answers once resolved
@@ -70,8 +71,11 @@ kick_reason = "Did not complete the room check in time"
 ban_after = 0               # ban on the Nth removal within ban_window (0 = never ban, 1 = ban at once)
 ban_window = "24h"
 ban_reason = "Repeatedly failed the room check"
-exempt_power_above = 0      # skip joiners whose power level is above this
+exempt_power_above = 0      # skip joiners whose power level is above this (0 acts as 1, the voice level)
 remember_passed = true      # someone who passed once is not checked again
+# cross_room_pass = "off"   # off | all | allow | deny (trust passes from other watched rooms)
+# cross_room_rooms = []     # room IDs for cross_room_pass = "allow" (whitelist) or "deny" (blacklist)
+# cross_room_pass_template = "{user}: welcome! Already verified in {from_room}."   # optional greeting; default off
 exempt_invited = true       # skip joiners invited by someone with power above exempt_power_above;
                             # in invite-only rooms, set false or all invited joiners skip the check
 allow_users = []            # e.g. ["@friend:example.org"]

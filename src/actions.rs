@@ -12,15 +12,17 @@ use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::room::Room;
 use matrix_sdk::ruma::api::client::membership::leave_room;
+use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
 use matrix_sdk::ruma::api::error::{ErrorKind, RetryAfter};
-use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::room::member::{MembershipState, RoomMemberEventContent};
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::events::{Mentions, StateEventType};
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, OwnedServerName, OwnedUserId, RoomId, UInt, UserId};
 use matrix_sdk::{Client, RoomState};
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::events::{self, Ev, MessageEv};
+use crate::levels;
 use crate::policy::{DEFAULT_RETRY_AFTER_MS, retry_wait_ms};
 
 /// Identifies one request for one pending join, so a late result for an old join or an
@@ -116,6 +118,19 @@ pub enum ActionResult {
         nick: Option<String>,
         result: Result<Option<String>, String>,
     },
+    /// Voice for `users`; `Ok` holds those who got it, without the ones who needed none.
+    VoiceGiven {
+        room: OwnedRoomId,
+        users: Vec<OwnedUserId>,
+        result: Result<Vec<OwnedUserId>, Failure>,
+    },
+    /// The `mute` command's change of the room's power levels; `Ok` says whether it changed any.
+    MuteSet {
+        room: OwnedRoomId,
+        on: bool,
+        reply_room: OwnedRoomId,
+        result: Result<bool, Failure>,
+    },
 }
 
 #[derive(Clone)]
@@ -147,6 +162,9 @@ pub struct Actions {
     invites: Arc<AtomicUsize>,
     /// Room history scans, one at a time, so a raid's scans cannot hold back `Verify`.
     scan_sem: Arc<Semaphore>,
+    /// Power level changes, one at a time: each reads the levels, edits and writes them, so
+    /// two at once would undo each other.
+    power_sem: Arc<Semaphore>,
     /// Permits in each semaphore.
     permits: u32,
     notice_permits: u32,
@@ -175,6 +193,8 @@ pub enum Request {
     Invite { room: OwnedRoomId, accept: bool },
     Join { room: OwnedRoomId },
     SetNick { room: OwnedRoomId, nick: Option<String> },
+    GiveVoice { room: OwnedRoomId, users: Vec<OwnedUserId> },
+    SetMute { room: OwnedRoomId, on: bool },
 }
 
 /// In tests, record the request and return instead of touching the network.
@@ -698,6 +718,37 @@ async fn change_nick(
     Ok(want)
 }
 
+/// Read a room's power levels from the server, apply `edit` and write them back if they
+/// changed. The SDK's copy may lack the bot's own last change until the next sync.
+async fn edit_power_levels<T>(
+    client: &Client,
+    room_id: &RoomId,
+    edit: impl FnOnce(&mut serde_json::Value) -> Result<T, String>,
+) -> Result<T, Failure> {
+    let room = client
+        .get_room(room_id)
+        .filter(|r| r.state() == RoomState::Joined)
+        .ok_or_else(|| Failure::Permanent("bot is not joined to the room".into()))?;
+    let read = async {
+        let req = get_state_event_for_key::v3::Request::new(
+            room_id.to_owned(),
+            StateEventType::RoomPowerLevels,
+            String::new(),
+        );
+        client.send(req).await.map_err(matrix_sdk::Error::from)
+    };
+    let current = with_timeout(OP_TIMEOUT, read).await.map_err(|e| classify(&e))?;
+    let before: serde_json::Value =
+        serde_json::from_str(current.event_or_content.get()).map_err(|e| Failure::Permanent(e.to_string()))?;
+    let mut levels = before.clone();
+    let done = edit(&mut levels).map_err(Failure::Permanent)?;
+    if levels != before {
+        let write = async { room.send_state_event_raw("m.room.power_levels", "", levels).await };
+        with_timeout(OP_TIMEOUT, write).await.map_err(|e| classify(&e))?;
+    }
+    Ok(done)
+}
+
 impl Actions {
     pub fn new(
         client: Client,
@@ -722,6 +773,7 @@ impl Actions {
             invite_sem: Arc::new(Semaphore::new(1)),
             invites: Arc::default(),
             scan_sem: Arc::new(Semaphore::new(1)),
+            power_sem: Arc::new(Semaphore::new(1)),
             permits: u32::try_from(concurrency).unwrap_or(u32::MAX),
             notice_permits: u32::try_from(notice_concurrency).unwrap_or(u32::MAX),
             tx,
@@ -752,6 +804,7 @@ impl Actions {
             invite_sem: Arc::new(Semaphore::new(1)),
             invites: Arc::default(),
             scan_sem: Arc::new(Semaphore::new(1)),
+            power_sem: Arc::new(Semaphore::new(1)),
             permits: 1,
             notice_permits: 1,
             tx,
@@ -1176,6 +1229,26 @@ impl Actions {
         });
     }
 
+    /// Give voice to users who passed (`levels::add_voice`).
+    pub fn give_voice(&self, room: OwnedRoomId, users: Vec<OwnedUserId>) {
+        record!(self, Request::GiveVoice { room, users });
+        let Some(client) = self.client.clone() else { return };
+        self.spawn_on(self.power_sem.clone(), async move {
+            let result = edit_power_levels(&client, &room, |l| levels::add_voice(l, &users)).await;
+            Some(ActionResult::VoiceGiven { room, users, result })
+        });
+    }
+
+    /// Mute newcomers or undo it (`levels::set_mute`). `reply_room` is where the command came from.
+    pub fn set_mute(&self, room: OwnedRoomId, on: bool, reply_room: OwnedRoomId) {
+        record!(self, Request::SetMute { room, on });
+        let Some(client) = self.client.clone() else { return };
+        self.spawn_on(self.power_sem.clone(), async move {
+            let result = edit_power_levels(&client, &room, |l| levels::set_mute(l, on)).await;
+            Some(ActionResult::MuteSet { room, on, reply_room, result })
+        });
+    }
+
     /// The bot's display name in a room from the local store. The outer `None`: not known.
     pub async fn own_nick(&self, room_id: &RoomId) -> Option<Option<String>> {
         let room = self.client.as_ref()?.get_room(room_id)?;
@@ -1213,6 +1286,7 @@ impl Actions {
         let _c = self.redact_sem.acquire().await;
         let _d = self.notice_sem.acquire_many(self.notice_permits).await;
         let _e = self.scan_sem.acquire().await;
+        let _f = self.power_sem.acquire().await;
         // Not `invite_sem` or `attachment_sem`: queued refusals or large uploads on a dead server would outlast TimeoutStopSec.
     }
 
@@ -1586,6 +1660,7 @@ mod tests {
             invite_sem: Arc::new(Semaphore::new(1)),
             invites: Arc::default(),
             scan_sem: Arc::new(Semaphore::new(1)),
+            power_sem: Arc::new(Semaphore::new(1)),
             permits: 1,
             notice_permits: 1,
             tx,

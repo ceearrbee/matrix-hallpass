@@ -15,6 +15,9 @@ Each room picks one mode:
 | ~count~  | a set number of messages (3 by default)                |
 | ~phrase~ | a phrase you choose, such as "I have read the rules"   |
 | ~code~   | the random 6-character code in their notice            |
+| ~react~  | the emoji named in their notice, as a reaction to it   |
+
+With ~react~, ~mute <room> on~ also keeps newcomers from posting until they pass.
 
 The default time limit is 10 minutes. Admins, moderators, allow-listed users and servers, and people who passed before are not checked. See [[file:docs/how-it-works.org][how it works]] for the details.
 
@@ -27,11 +30,11 @@ Before you start: create a password-capable bot account, turn off its homeserver
 With Podman (setup wizard + Quadlet):
 #+begin_src sh
 podman run -it --rm -v matrix-hallpass-data:/data:Z \
-  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc3 setup
+  ghcr.io/ceearrbee/matrix-hallpass:0.1.1-rc4 setup
 # Then copy deploy/matrix-hallpass.container to ~/.config/containers/systemd/,
 # remove Exec=, Secret=hallpass_password and the config.toml Volume= line, so the bot reads /data/config.toml
 #+end_src
-The same image is also mirrored on Docker Hub as ~docker.io/ceearrbee/matrix-hallpass:0.1.1-rc3~. For headless Podman with ~podman secret~ or for systemd, see [[file:docs/install.org][docs/install.org]].
+The same image is also mirrored on Docker Hub as ~docker.io/ceearrbee/matrix-hallpass:0.1.1-rc4~. For headless Podman with ~podman secret~ or for systemd, see [[file:docs/install.org][docs/install.org]].
 
 With systemd and the release binary (without running ~setup~ as root):
 #+begin_src sh

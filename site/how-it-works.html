@@ -39,7 +39,8 @@
 
 <h2>Exemptions &amp; Synapse note</h2>
 <ul>
-  <li>Admins (<code>bot.admins</code>), users above <code>exempt_power_above</code>, <code>allow_users</code>, <code>allow_servers</code>, manual <code>exempt</code> users and past passers (<code>remember_passed</code>) skip checks.</li>
+  <li>Admins (<code>bot.admins</code>), users above <code>exempt_power_above</code>, <code>allow_users</code>, <code>allow_servers</code>, manual <code>exempt</code> users and past passers (<code>remember_passed</code>) skip checks. A ban drops the earlier pass.</li>
+  <li><code>cross_room_pass</code> (off by default) skips users who passed in another watched room that this room trusts.</li>
   <li><code>exempt_invited</code> skips users invited by someone above <code>exempt_power_above</code>. Set <code>exempt_invited = false</code> in invite-only rooms. Note: <code>exempt_invited</code> relies on Synapse's <code>unsigned.prev_sender</code> and does nothing on non-Synapse servers.</li>
 </ul>
 
@@ -60,7 +61,7 @@
 <p>Full technical details and benchmarks: <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/docs/how-it-works.org">docs/how-it-works.org</a>.</p>
 
 <footer>
-  matrix-hallpass 0.1.1-rc3 ·
+  matrix-hallpass 0.1.1-rc4 ·
   <a href="https://github.com/ceearrbee/matrix-hallpass/blob/HEAD/LICENSE">AGPL-3.0-or-later</a>
 </footer>
 

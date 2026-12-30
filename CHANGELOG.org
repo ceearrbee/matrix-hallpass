@@ -2,6 +2,27 @@
 
 All notable changes. The format follows [[https://keepachangelog.com/en/1.1.0/][Keep a Changelog]], and versions follow [[https://semver.org/][Semantic Versioning]].
 
+* 0.1.1-rc4 - 2026-12-30
+** Added
+- Mode ~react~: each joiner passes by reacting to their notice with the emoji it names for them (random, or the ~emoji~ setting). One or two joiners at once get a notice of their own; more share notices of up to 25 users.
+- ~mute <room> on|off~ (bot admins): newcomers cannot post until they pass in ~react~ mode, which gives them power level 1. The bot needs the level to change power levels.
+- Schema 10: users who wait for voice, and an index on passes by user. Rolling back to 0.1.1-rc3 or older needs the ~state.db.pre-v10~ backup.
+- ~cross_room_pass~ (~crosspass off|all|allow|deny~, off by default) trusts passes from other watched rooms: someone who passed in a trusted room is not checked, and a pass releases them in every room that trusts it. ~cross_room_rooms~ (~crossrooms~) lists the rooms for ~allow~ and ~deny~, and ~cross_room_pass_template~ (~crossmsg~) posts a greeting with ~{user}~ and ~{from_room}~.
+
+** Changed
+- Power level 1 no longer skips the check or makes an inviter trusted, also with ~exempt_power_above = 0~: the bot gives that level to everyone who passes in a muted room.
+- ~react~, ~mute~, ~emoji~, ~crosspass~, ~crossrooms~, ~crossmsg~ and the ~cross_room_*~ setting names cannot be room names. A room that uses one is still watched, without a name, and the bot logs a warning.
+- A ban in a watched room drops the user's earlier pass there, so they are checked again if they are unbanned and rejoin.
+- ~kick~ and ~ban~ in the control room need no room name when only one room is watched.
+- ~stats <room> all~ and ~config <room> bot~ are usage errors.
+- ~{{user}}~ in ~notice_template~ and ~group_notice_template~ fills the inner placeholder.
+
+** Fixed
+- ~exempt~ on a waiting user no longer records a pass, so ~unexempt~ makes the bot check them again.
+- After dry run ends, someone whose timeout was being verified gets a notice and a full timeout again.
+- The bot tries a ban again once it gets the ban power back.
+- The report draws the pass-rate line only with at least 2 points.
+
 * 0.1.1-rc3 - 2026-12-17
 ** Added
 - ~report [room|all] [days]~ attaches a self-contained HTML report of stats over time (default 30 days, max 365): a plain-language summary with the previous period for windows up to 182 days, a stacked chart with a legend (weekly bars above 60 days, patterns as well as colour), removal reasons, per-room tables and definitions. The charts and tables need JavaScript; without it the file shows a short summary and the definitions. The report filters by room and dates, groups by day, week or month, opens a bar or row to drill down, and sorts every table, marks busy days (3 times the median day, or overflow), shows joins per UTC weekday and hour over the last 30 days, saves tables as CSV, draws a 7-day pass rate and setting-change markers, shows time to pass, the shares of joins that timed out or used up ~max_attempts~, and repeat removals; one inline script is allowed by its CSP hash.
